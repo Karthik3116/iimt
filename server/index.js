@@ -1671,7 +1671,7 @@ app.post('/api/admin/mhe-watch/run', mheAdminLimiter, async (req, res) => {
 // ============================================================
 
 const BASE_URL = "https://olt.iimtrichy.ac.in";
-const LOGIN_URL = `${BASE_URL}/Default.aspx`;
+const LOGIN_URL = `${BASE_URL}/default.aspx?ReturnUrl=%2fSubjectAttendance`;
 const ATTENDANCE_URL = `${BASE_URL}/SubjectAttendance`;
 
 const OLT_PROGRAM = "PGPM 2026-28";
@@ -1748,7 +1748,6 @@ class OLTClient {
         this.browser = null;
         this.context = null;
         this.page = null;
-        this.cookies = {};
     }
 
     async init() {
@@ -1768,22 +1767,22 @@ class OLTClient {
         if (proxy) launchOptions.proxy = proxy;
 
         this.browser = await chromium.launch(launchOptions);
+
+        // Keep OS and Chrome version identical to Sec-CH-UA headers (only strip "HeadlessChrome")
+        const tempCtx = await this.browser.newContext();
+        const tempPage = await tempCtx.newPage();
+        const rawUa = await tempPage.evaluate(() => navigator.userAgent);
+        await tempCtx.close();
+
         this.context = await this.browser.newContext({
-            userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            userAgent: rawUa.replace(/HeadlessChrome/g, 'Chrome'),
             viewport: { width: 1366, height: 768 },
-            locale: 'en-US',
+            locale: 'en-IN',
             timezoneId: 'Asia/Kolkata'
         });
 
         await this.context.addInitScript(() => {
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-        });
-
-        // Skip heavy media assets to save RAM, but keep JS/CSS so Cloudflare checks can run
-        await this.context.route('**/*', (route) => {
-            const type = route.request().resourceType();
-            if (['image', 'font', 'media'].includes(type)) return route.abort();
-            return route.continue();
         });
 
         this.page = await this.context.newPage();
@@ -1811,6 +1810,7 @@ class OLTClient {
     async get(url) {
         const res = await this.page.goto(url, { waitUntil: 'domcontentloaded' });
         await this.waitIfCloudflareChallenge(15000);
+        await this.page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
         const data = await this.page.content();
         const status = res ? res.status() : 200;
         const headers = res ? res.headers() : {};
@@ -1823,7 +1823,6 @@ class OLTClient {
             params.append(k, v === undefined || v === null ? '' : String(v));
         }
 
-        // Only pass browser-safe headers; Chromium automatically sends Cookie, Origin, and Referer
         const safeHeaders = {
             'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8'
         };
@@ -1831,23 +1830,28 @@ class OLTClient {
         if (headers['X-Requested-With']) safeHeaders['X-Requested-With'] = headers['X-Requested-With'];
         if (headers['Cache-Control']) safeHeaders['Cache-Control'] = headers['Cache-Control'];
 
-        return await this.page.evaluate(async ({ targetUrl, bodyStr, reqHeaders }) => {
-            const resp = await fetch(targetUrl, {
-                method: 'POST',
-                credentials: 'include',
-                headers: reqHeaders,
-                body: bodyStr
+        return await this.page.evaluate(({ targetUrl, bodyStr, reqHeaders }) => {
+            return new Promise((resolve, reject) => {
+                const xhr = new XMLHttpRequest();
+                xhr.open('POST', targetUrl, true);
+                xhr.withCredentials = true;
+                for (const [k, v] of Object.entries(reqHeaders)) {
+                    xhr.setRequestHeader(k, v);
+                }
+                xhr.onload = () => {
+                    resolve({
+                        status: xhr.status,
+                        headers: {
+                            server: xhr.getResponseHeader('server') || '',
+                            'cf-ray': xhr.getResponseHeader('cf-ray') || '',
+                            'cf-mitigated': xhr.getResponseHeader('cf-mitigated') || ''
+                        },
+                        data: xhr.responseText || ''
+                    });
+                };
+                xhr.onerror = () => reject(new Error('XHR network error during OLT postback'));
+                xhr.send(bodyStr);
             });
-            const text = await resp.text();
-            return {
-                status: resp.status,
-                headers: {
-                    server: resp.headers.get('server') || '',
-                    'cf-ray': resp.headers.get('cf-ray') || '',
-                    'cf-mitigated': resp.headers.get('cf-mitigated') || ''
-                },
-                data: text
-            };
         }, { targetUrl: url, bodyStr: params.toString(), reqHeaders: safeHeaders });
     }
 }
@@ -2116,65 +2120,78 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
     try {
         await client.init();
 
-        // Step 1: Open the login page and collect ASP.NET form state.
+        // Step 1: Open the real login page and wait for inputs to appear.
         report(0, 'Connecting to OLT portal…');
         const initial = await client.get(LOGIN_URL);
         const initialText = typeof initial.data === 'string' ? initial.data : String(initial.data || '');
 
-        let state = parseFullForm(initialText);
-        if (!state.__VIEWSTATE) {
+        const userInput = client.page.locator('input[name="ctl00$Login1$LoginView1$UserName"], #ctl00_Login1_LoginView1_UserName').first();
+        const passInput = client.page.locator('input[name="ctl00$Login1$LoginView1$Password"], #ctl00_Login1_LoginView1_Password').first();
+        const loginBtn = client.page.locator('#ctl00_Login1_LoginView1_ButtonLogin, [name="ctl00$Login1$LoginView1$ButtonLogin"], input[type="submit"], button[type="submit"]').first();
+
+        const formReady = await userInput.waitFor({ state: 'visible', timeout: 15000 }).then(() => true).catch(() => false);
+        if (!formReady) {
             const title = await client.page.title().catch(() => '');
             const blocked = isCloudflareBlock(initial, initialText) ||
                 /attention required|just a moment|access denied|sorry, you have been blocked/i.test(title + ' ' + initialText);
-            console.error('[OLT] Login page failed to load:', {
+            console.error('[OLT] Login page failed to render:', {
                 status: initial.status,
                 title,
                 cfRay: initial.headers['cf-ray'] || null,
-                blocked,
-                snippet: initialText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().substring(0, 300)
+                blocked
             });
             if (blocked) {
-                const err = new Error(`Cloudflare blocked Render's IP (page title: "${title || 'Blocked'}").`);
+                const err = new Error(`Cloudflare blocked Render's IP on login page (HTTP ${initial.status}, title: "${title || 'Blocked'}").`);
                 err.code = 'CLOUDFLARE_BLOCK';
                 throw err;
             }
             throw new Error('Could not load OLT login form.');
         }
 
-        // Step 2: Submit the login form.
-        state['ctl00$Login1$LoginView1$UserName'] = username;
-        state['ctl00$Login1$LoginView1$Password'] = password;
-        state['ctl00$Login1$TextBoxIP'] = "";
-        state['ctl00$Login1$TextBoxOTP'] = "";
-        state['ctl00$ToolkitScriptManager1'] = 'ctl00$UpdatePanel1|ctl00$Login1$LoginView1$ButtonLogin';
-        state['__EVENTTARGET'] = 'ctl00$Login1$LoginView1$ButtonLogin';
-        state['__EVENTARGUMENT'] = '';
-        state['__LASTFOCUS'] = '';
-        state['__ASYNCPOST'] = 'true';
-
+        // Step 2: Fill credentials and click the actual ASP.NET Login button.
         report(1, 'Verifying your credentials…');
-        const loginRes = await client.post(LOGIN_URL, state, {
-            'Cache-Control': 'no-cache',
-            'X-MicrosoftAjax': 'Delta=true',
-            'X-Requested-With': 'XMLHttpRequest'
-        });
-        const loginText = typeof loginRes.data === 'string' ? loginRes.data : String(loginRes.data || '');
+        await userInput.click();
+        await userInput.fill(String(username));
+        await passInput.click();
+        await passInput.fill(String(password));
+        await client.page.waitForTimeout(400);
 
-        if (isCloudflareBlock(loginRes, loginText)) {
-            console.error('[OLT] Cloudflare blocked login POST:', {
-                status: loginRes.status,
-                cfRay: loginRes.headers['cf-ray'] || null
+        const [loginRes] = await Promise.all([
+            client.page.waitForResponse(
+                (r) => /default\.aspx/i.test(r.url()) && r.request().method() === 'POST',
+                { timeout: 30000 }
+            ),
+            loginBtn.click()
+        ]);
+
+        const loginStatus = loginRes.status();
+        const loginHeaders = loginRes.headers();
+        const loginText = await loginRes.text().catch(() => '');
+
+        // Let ASP.NET PageRequestManager process any pageRedirect||
+        await client.page.waitForTimeout(1500);
+        const afterLoginUrl = client.page.url();
+
+        if (isCloudflareBlock({ status: loginStatus, headers: loginHeaders }, loginText)) {
+            console.error('[OLT] Cloudflare blocked real browser login POST:', {
+                status: loginStatus,
+                cfRay: loginHeaders['cf-ray'] || null,
+                cfMitigated: loginHeaders['cf-mitigated'] || null,
+                snippet: loginText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().substring(0, 300)
             });
-            const err = new Error('OLT portal blocked the login request via Cloudflare.');
+            const err = new Error(
+                `Cloudflare blocked the login POST (HTTP ${loginStatus}, cf-mitigated: ${loginHeaders['cf-mitigated'] || 'none'}, ray: ${loginHeaders['cf-ray'] || 'n/a'}).`
+            );
             err.code = 'CLOUDFLARE_BLOCK';
             throw err;
         }
 
-        if (!loginText.includes('pageRedirect||')) {
+        const loggedIn = loginText.includes('pageRedirect||') || !/default\.aspx/i.test(afterLoginUrl);
+        if (!loggedIn) {
             console.warn('[OLT] Login rejected:', {
-                status: loginRes.status,
-                cfRay: loginRes.headers['cf-ray'] || null,
-                passLength: password ? password.length : 0,
+                status: loginStatus,
+                afterLoginUrl,
+                cfRay: loginHeaders['cf-ray'] || null,
                 snippet: loginText.replace(/\s+/g, ' ').substring(0, 400)
             });
             const err = new Error('Invalid OLT Credentials');
@@ -2197,7 +2214,7 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
             throw err;
         }
 
-        state = parseFullForm(attendanceText);
+        let state = parseFullForm(attendanceText);
         let subjectOptions = getSubjectOptions(attendanceText);
 
         // Step 4: Select program and academic term.
@@ -2222,10 +2239,6 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
             report(2 + i, `Fetching ${subject} (${i + 1}/${subjects.length})…`);
 
             const subjectValue = resolveSubjectValue(subject, subjectOptions);
-            if (subjectValue !== subject) {
-                console.log(`[Attendance] "${subject}" resolved to dropdown value "${subjectValue}"`);
-            }
-
             const candidates = subjectValueCandidates(subjectValue);
             let attendanceData = null;
 
@@ -2235,12 +2248,7 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
                     await dropdownPostback(client, state, SUBJECT_DROPDOWN, candidate);
                     const sectionHtml = await dropdownPostback(client, state, SECTION_DROPDOWN, cleanSection);
                     attendanceData = extractAttendance(sectionHtml, username);
-
-                    if (attendanceData !== null) {
-                        break;
-                    }
-
-                    console.warn(`[Attendance] No data for "${subject}" (attempt ${attempt + 1}, value=${JSON.stringify(candidate)}). Response snippet: ${String(sectionHtml).replace(/\s+/g, ' ').substring(0, 200)}`);
+                    if (attendanceData !== null) break;
                 } catch (subjectErr) {
                     console.error(`Request failed for ${subject} (attempt ${attempt + 1}):`, subjectErr.message);
                 }
