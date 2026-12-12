@@ -1,9 +1,12 @@
 import * as cheerio from 'cheerio';
+import { Impit } from 'impit';
 
 const BASE_URL = 'https://olt.iimtrichy.ac.in';
 const LOGIN_URL = `${BASE_URL}/default.aspx?ReturnUrl=%2fSubjectAttendance`;
 const ATTENDANCE_URL = `${BASE_URL}/SubjectAttendance`;
 const OLT_PROGRAM = 'PGPM 2026-28';
+
+
 
 const TERMS = {
     'Term-I': [
@@ -32,15 +35,17 @@ const PROGRAM_DROPDOWN = 'ctl00$Main$AttendanceReport$ProgTermSubSec1$DropDownLi
 const TERM_DROPDOWN = 'ctl00$Main$AttendanceReport$ProgTermSubSec1$DropDownListTermNo';
 const OLT_TABLE_ID = 'ctl00_Main_AttendanceReport_GridViewAttendanceMerged';
 
+
 const DEFAULT_HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'en-IN,en-US;q=0.9,en;q=0.8'
 };
 
+
 class OltHttpClient {
     constructor() {
         this.cookies = {};
+        this.impit = new Impit({ browser: 'chrome', timeout: 12000 });
     }
 
     updateCookies(headers) {
@@ -67,17 +72,18 @@ class OltHttpClient {
     }
 
     async requestWithTimeout(url, options, timeoutMs = 12000) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-            return await fetch(url, { ...options, signal: controller.signal });
-        } catch (err) {
-            if (err && err.name === 'AbortError') {
+        const fetchPromise = this.impit.fetch(url, options);
+        fetchPromise.catch(() => {});
+        let timer;
+        const timeoutPromise = new Promise((_, reject) => {
+            timer = setTimeout(() => {
                 const timeoutErr = new Error(`Timed out after ${timeoutMs}ms reaching ${url}`);
                 timeoutErr.code = 'OLT_TIMEOUT';
-                throw timeoutErr;
-            }
-            throw err;
+                reject(timeoutErr);
+            }, timeoutMs);
+        });
+        try {
+            return await Promise.race([fetchPromise, timeoutPromise]);
         } finally {
             clearTimeout(timer);
         }
