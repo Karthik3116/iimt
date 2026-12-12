@@ -43,7 +43,23 @@ app.use((req, res, next) => {
 });
 
 app.use(mongoSanitize());
-app.use(xss());
+
+// Skip xss-clean on routes that carry raw passwords so characters like < or > are not mutated
+const PASSWORD_ROUTES = new Set([
+    '/api/user/olt-credentials',
+    '/api/assignments/fetch',
+    '/api/admin/data',
+    '/api/admin/user-details',
+    '/api/admin/insights',
+    '/api/admin/mhe-watch/status',
+    '/api/admin/mhe-watch/test-mail',
+    '/api/admin/mhe-watch/run'
+]);
+const xssMiddleware = xss();
+app.use((req, res, next) => {
+    if (PASSWORD_ROUTES.has(req.path)) return next();
+    return xssMiddleware(req, res, next);
+});
 
 const globalLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -328,8 +344,8 @@ app.post('/api/user/olt-credentials', authenticateUser, async (req, res) => {
     try {
         const { username, password } = req.body;
         await User.findByIdAndUpdate(req.user.id, {
-            oltUsername: username,
-            oltPassword: encryptText(password)
+            oltUsername: String(username || '').trim(),
+            oltPassword: encryptText(String(password || ''))
         });
         AnalyticsEvent.create({ userEmail: req.user.email, eventType: 'action', eventName: 'save_olt_creds' }).catch(() => {});
         res.json({ success: true });
@@ -1704,7 +1720,7 @@ app.post('/api/admin/mhe-watch/run', mheAdminLimiter, async (req, res) => {
 });
 
 // ============================================================
-// OLT SCRAPING ENGINE (ported from verified olt_attendance.py)
+// OLT SCRAPING ENGINE (ported from olt_attendance.py + browser recording fixes)
 // ============================================================
 
 const BASE_URL = "https://olt.iimtrichy.ac.in";
@@ -1791,7 +1807,9 @@ class OLTClient {
             transformResponse: [(data) => data],
             headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
+                "Accept": "*/*",
                 "Accept-Language": "en-US,en;q=0.9",
+                "Accept-Encoding": "gzip, deflate",
                 "Connection": "keep-alive"
             }
         });
@@ -1833,7 +1851,7 @@ class OLTClient {
         }
 
         const reqHeaders = {
-            'Content-Type': 'application/x-www-form-urlencoded',
+            'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
             ...headers
         };
         const cookieStr = this.getCookieStr();
@@ -1843,6 +1861,20 @@ class OLTClient {
         this.updateCookies(res.headers);
         return res;
     }
+}
+
+function isCloudflareBlock(res, bodyText) {
+    if (!res) return false;
+    if (res.headers && res.headers['cf-mitigated']) return true;
+    if (res.status === 403 || res.status === 503) {
+        if (/just a moment|attention required.*cloudflare|cf-browser-verification|checking your browser/i.test(bodyText || '')) {
+            return true;
+        }
+        if (res.headers && String(res.headers['server'] || '').toLowerCase().includes('cloudflare')) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function parseFullForm(html) {
@@ -1895,6 +1927,7 @@ async function dropdownPostback(client, state, field, value) {
         'Cache-Control': 'no-cache',
         'X-MicrosoftAjax': 'Delta=true',
         'X-Requested-With': 'XMLHttpRequest',
+        'Origin': BASE_URL,
         'Referer': ATTENDANCE_URL
     };
 
@@ -2097,9 +2130,30 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
     // Step 1: Open the login page and collect ASP.NET form state.
     report(0, 'Connecting to OLT portal…');
     const initial = await client.get(LOGIN_URL);
-    let state = parseFullForm(initial.data);
+    const initialText = typeof initial.data === 'string' ? initial.data : String(initial.data || '');
 
-    // Step 2: Submit the login form.
+    if (isCloudflareBlock(initial, initialText)) {
+        console.error('[OLT] Cloudflare blocked GET /Default.aspx:', {
+            status: initial.status,
+            cfRay: initial.headers['cf-ray'] || null
+        });
+        const err = new Error('OLT portal blocked the server request via Cloudflare.');
+        err.code = 'CLOUDFLARE_BLOCK';
+        throw err;
+    }
+
+    let state = parseFullForm(initialText);
+    if (!state.__VIEWSTATE) {
+        console.error('[OLT] Missing __VIEWSTATE on login page:', {
+            status: initial.status,
+            location: initial.headers.location || null,
+            cookies: Object.keys(client.cookies),
+            snippet: initialText.replace(/\s+/g, ' ').substring(0, 300)
+        });
+        throw new Error('Could not load OLT login form.');
+    }
+
+    // Step 2: Submit the login form (headers matched to browser recording).
     state['ctl00$Login1$LoginView1$UserName'] = username;
     state['ctl00$Login1$LoginView1$Password'] = password;
     state['ctl00$Login1$TextBoxIP'] = "";
@@ -2112,12 +2166,32 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
 
     report(1, 'Verifying your credentials…');
     const loginRes = await client.post(LOGIN_URL, state, {
+        'Cache-Control': 'no-cache',
         'X-MicrosoftAjax': 'Delta=true',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Origin': BASE_URL,
         'Referer': LOGIN_URL
     });
     const loginText = typeof loginRes.data === 'string' ? loginRes.data : String(loginRes.data || '');
 
+    if (isCloudflareBlock(loginRes, loginText)) {
+        console.error('[OLT] Cloudflare blocked login POST:', {
+            status: loginRes.status,
+            cfRay: loginRes.headers['cf-ray'] || null
+        });
+        const err = new Error('OLT portal blocked the login request via Cloudflare.');
+        err.code = 'CLOUDFLARE_BLOCK';
+        throw err;
+    }
+
     if (!loginText.includes('pageRedirect||')) {
+        console.warn('[OLT] Login rejected:', {
+            status: loginRes.status,
+            location: loginRes.headers.location || null,
+            cfRay: loginRes.headers['cf-ray'] || null,
+            passLength: password ? password.length : 0,
+            snippet: loginText.replace(/\s+/g, ' ').substring(0, 400)
+        });
         const err = new Error('Invalid OLT Credentials');
         err.code = 'INVALID_CREDS';
         throw err;
@@ -2126,8 +2200,20 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
     // Step 3: Open the attendance page.
     report(2, 'Loading your attendance report…');
     const attendanceRes = await client.get(ATTENDANCE_URL, { 'Referer': LOGIN_URL });
-    state = parseFullForm(attendanceRes.data);
-    let subjectOptions = getSubjectOptions(attendanceRes.data);
+    const attendanceText = typeof attendanceRes.data === 'string' ? attendanceRes.data : String(attendanceRes.data || '');
+
+    if (isCloudflareBlock(attendanceRes, attendanceText)) {
+        console.error('[OLT] Cloudflare blocked GET /SubjectAttendance:', {
+            status: attendanceRes.status,
+            cfRay: attendanceRes.headers['cf-ray'] || null
+        });
+        const err = new Error('OLT portal blocked the attendance request via Cloudflare.');
+        err.code = 'CLOUDFLARE_BLOCK';
+        throw err;
+    }
+
+    state = parseFullForm(attendanceText);
+    let subjectOptions = getSubjectOptions(attendanceText);
 
     // Step 4: Select program and academic term.
     if (state[PROGRAM_DROPDOWN] !== OLT_PROGRAM) {
@@ -2247,6 +2333,11 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
             setAttendanceProgress(userId, 0, 'Invalid OLT credentials.', 'error', totalSteps);
             clearAttendanceProgressSoon(userId);
             return res.status(400).json({ error: 'Invalid OLT Credentials' });
+        }
+        if (error.code === 'CLOUDFLARE_BLOCK') {
+            setAttendanceProgress(userId, 0, 'OLT blocked the cloud server (Cloudflare).', 'error', totalSteps);
+            clearAttendanceProgressSoon(userId);
+            return res.status(502).json({ error: error.message });
         }
         console.error("OLT Attendance Error:", error);
         setAttendanceProgress(userId, 0, 'Error connecting to OLT portal.', 'error', totalSteps);
