@@ -1,7 +1,28 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import { ClipboardCheck, AlertCircle, RefreshCw, ChevronUp, ChevronDown } from 'lucide-react';
 import CredentialForm from './CredentialForm';
 import { trackEvent } from './config';
+
+const TERM_SUBJECTS = {
+  'Term-I': [
+    'Business Statistics',
+    'Financial Reporting and Analysis',
+    'Managerial Communication',
+    'Managerial Economics',
+    'Marketing Management -I',
+    'Micro Organizational Behaviour'
+  ],
+  'Term-II': [
+    'Business Ethics',
+    'Corporate Finance',
+    'Information Systems for Managers',
+    'Macro Economics for Managers',
+    'Macro Organizational Behaviour',
+    'Marketing Management-II',
+    'Operations Research for Managers',
+    'The Entrepreneurial Manager'
+  ]
+};
 
 function AttendanceTab({
   hasOltCreds,
@@ -14,7 +35,6 @@ function AttendanceTab({
   attendanceFetchedSection,
   isFetchingAttendance,
   fetchAttendance,
-  fetchProgress,
   expandedSubject,
   setExpandedSubject,
   term,
@@ -23,6 +43,53 @@ function AttendanceTab({
   setSettingsSectionDraft,
   setShowSettingsModal
 }) {
+  const [simProgress, setSimProgress] = useState({
+    pct: 0,
+    step: 0,
+    total: 10,
+    message: 'Connecting to OLT portal…'
+  });
+
+  useEffect(() => {
+    if (!isFetchingAttendance) {
+      setSimProgress({
+        pct: 0,
+        step: 0,
+        total: (TERM_SUBJECTS[term] || TERM_SUBJECTS['Term-II']).length + 2,
+        message: 'Connecting to OLT portal…'
+      });
+      return;
+    }
+
+    const subjects = TERM_SUBJECTS[term] || TERM_SUBJECTS['Term-II'];
+    const stages = [
+      'Connecting to OLT portal…',
+      'Authenticating your session…',
+      ...subjects.map((sub) => `Fetching ${sub}…`),
+      'Finalizing attendance summary…'
+    ];
+    const total = stages.length;
+    const startedAt = Date.now();
+
+    setSimProgress({ pct: 3, step: 0, total, message: stages[0] });
+
+    const intervalId = setInterval(() => {
+      const elapsedSec = (Date.now() - startedAt) / 1000;
+      // Smooth asymptotic curve: fast start, steady climb, slows gently near 95%
+      const pct = Math.min(95, Math.max(3, Math.round(95 * (1 - Math.exp(-elapsedSec / 14)))));
+      const step = Math.min(total - 1, Math.floor((pct / 95) * total));
+
+      let message = stages[step];
+      if (elapsedSec > 35 && pct >= 90) {
+        message = 'Waking up sync server & verifying OLT session…';
+      }
+
+      setSimProgress({ pct, step, total, message });
+    }, 250);
+
+    return () => clearInterval(intervalId);
+  }, [isFetchingAttendance, term]);
+
   if (!hasOltCreds || showCredsForm) {
     return (
       <CredentialForm
@@ -113,15 +180,7 @@ function AttendanceTab({
   }
 
   if (isFetchingAttendance) {
-    const total = fetchProgress.total || 8;
-    const step = Math.min(
-      fetchProgress.step || 0,
-      total
-    );
-
-    const pct = Math.round(
-      (step / total) * 100
-    );
+    const { pct, step, total, message } = simProgress;
 
     return (
       <div className="attendance-fetch-progress">
@@ -135,14 +194,13 @@ function AttendanceTab({
         </div>
 
         <div className="fetch-progress-message">
-          {fetchProgress.message ||
-            'Connecting to OLT Portal…'}
+          {message}
         </div>
 
         <div className="fetch-progress-bar-track">
           <div
             className="fetch-progress-bar-fill"
-            style={{ width: `${pct}%` }}
+            style={{ width: `${pct}%`, transition: 'width 0.25s linear' }}
           />
         </div>
 
