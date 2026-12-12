@@ -34,4 +34,4 @@ RUN python -m camoufox fetch
 
 EXPOSE 7860
 
-CMD ["sh", "-c", "exec xvfb-run -a -s '-screen 0 1920x1080x24' uvicorn app:app --host 0.0.0.0 --port ${PORT:-7860}"]
+CMD ["sh", "-c", "echo Starting OLT relay on port ${PORT:-10000} && exec uvicorn app:app --host 0.0.0.0 --port ${PORT:-10000}"]

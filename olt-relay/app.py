@@ -1,10 +1,11 @@
 import os
 import re
+import subprocess
 import threading
+import time
 from urllib.parse import urlencode
 
 from bs4 import BeautifulSoup
-from camoufox.sync_api import Camoufox
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -255,107 +256,144 @@ def wait_if_cloudflare(page, max_seconds=15):
         page.wait_for_timeout(1000)
 
 
+def start_xvfb(display=":99"):
+    num = display.lstrip(":")
+    for path in (f"/tmp/.X{num}-lock", f"/tmp/.X11-unix/X{num}"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    proc = subprocess.Popen(
+        ["Xvfb", display, "-screen", "0", "1920x1080x24", "-ac", "-nolisten", "tcp"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    sock = f"/tmp/.X11-unix/X{num}"
+    for _ in range(40):
+        if proc.poll() is not None:
+            err = proc.stderr.read() if proc.stderr else ""
+            raise RuntimeError(f"Xvfb exited early (code {proc.returncode}): {err.strip()}")
+        if os.path.exists(sock):
+            return proc
+        time.sleep(0.1)
+    return proc
+
+
 def scrape_olt(username: str, password: str, section: str, term: str) -> dict:
     resolved_term = term if term in TERMS else "Term-II"
     subjects = TERMS[resolved_term]
     clean_section = str(section or "A").strip().upper()
 
-    with Camoufox(headless=False, humanize=True, i_know_what_im_doing=True) as browser:
-        page = browser.new_page()
-        page.set_default_timeout(30000)
+    xvfb_proc = start_xvfb(":99")
+    os.environ["DISPLAY"] = ":99"
 
-        # 1. Open login page
-        res = page.goto(LOGIN_URL, wait_until="domcontentloaded")
-        wait_if_cloudflare(page, 15)
+    try:
+        from camoufox.sync_api import Camoufox
 
-        user_input = page.locator(
-            'input[name="ctl00$Login1$LoginView1$UserName"], #ctl00_Login1_LoginView1_UserName'
-        ).first
-        pass_input = page.locator(
-            'input[name="ctl00$Login1$LoginView1$Password"], #ctl00_Login1_LoginView1_Password'
-        ).first
-        login_btn = page.locator(
-            '#ctl00_Login1_LoginView1_ButtonLogin, [name="ctl00$Login1$LoginView1$ButtonLogin"], input[type="submit"], button[type="submit"]'
-        ).first
+        with Camoufox(headless=False, humanize=True, i_know_what_im_doing=True) as browser:
+            page = browser.new_page()
+            page.set_default_timeout(30000)
 
-        if not user_input.is_visible():
-            status = res.status if res else 0
-            ray = res.headers.get("cf-ray") if res else "n/a"
-            raise RuntimeError(f"CLOUDFLARE_BLOCK:Login page blocked (HTTP {status}, ray: {ray})")
+            # 1. Open login page
+            res = page.goto(LOGIN_URL, wait_until="domcontentloaded")
+            wait_if_cloudflare(page, 15)
 
-        # 2. Fill credentials and click Login
-        user_input.click()
-        user_input.fill(username)
-        pass_input.click()
-        pass_input.fill(password)
-        page.wait_for_timeout(400)
+            user_input = page.locator(
+                'input[name="ctl00$Login1$LoginView1$UserName"], #ctl00_Login1_LoginView1_UserName'
+            ).first
+            pass_input = page.locator(
+                'input[name="ctl00$Login1$LoginView1$Password"], #ctl00_Login1_LoginView1_Password'
+            ).first
+            login_btn = page.locator(
+                '#ctl00_Login1_LoginView1_ButtonLogin, [name="ctl00$Login1$LoginView1$ButtonLogin"], input[type="submit"], button[type="submit"]'
+            ).first
 
-        with page.expect_response(
-            lambda r: "default.aspx" in r.url.lower() and r.request.method == "POST",
-            timeout=30000,
-        ) as resp_info:
-            login_btn.click()
+            if not user_input.is_visible():
+                status = res.status if res else 0
+                ray = res.headers.get("cf-ray") if res else "n/a"
+                raise RuntimeError(f"CLOUDFLARE_BLOCK:Login page blocked (HTTP {status}, ray: {ray})")
 
-        login_res = resp_info.value
-        login_text = login_res.text()
-        page.wait_for_timeout(1200)
+            # 2. Fill credentials and click Login
+            user_input.click()
+            user_input.fill(username)
+            pass_input.click()
+            pass_input.fill(password)
+            page.wait_for_timeout(400)
 
-        if login_res.headers.get("cf-mitigated") or login_res.status in (403, 503):
-            raise RuntimeError(
-                f"CLOUDFLARE_BLOCK:Login POST blocked (HTTP {login_res.status}, ray: {login_res.headers.get('cf-ray', 'n/a')})"
-            )
+            with page.expect_response(
+                lambda r: "default.aspx" in r.url.lower() and r.request.method == "POST",
+                timeout=30000,
+            ) as resp_info:
+                login_btn.click()
 
-        if "pageRedirect||" not in login_text and "default.aspx" in page.url.lower():
-            raise ValueError("INVALID_CREDS")
+            login_res = resp_info.value
+            login_text = login_res.text()
+            page.wait_for_timeout(1200)
 
-        # 3. Navigate to attendance page
-        att_res = page.goto(ATTENDANCE_URL, wait_until="domcontentloaded")
-        wait_if_cloudflare(page, 10)
-        att_html = page.content()
+            if login_res.headers.get("cf-mitigated") or login_res.status in (403, 503):
+                raise RuntimeError(
+                    f"CLOUDFLARE_BLOCK:Login POST blocked (HTTP {login_res.status}, ray: {login_res.headers.get('cf-ray', 'n/a')})"
+                )
 
-        if att_res and (att_res.headers.get("cf-mitigated") or att_res.status in (403, 503)):
-            raise RuntimeError(f"CLOUDFLARE_BLOCK:Attendance page blocked (HTTP {att_res.status})")
+            if "pageRedirect||" not in login_text and "default.aspx" in page.url.lower():
+                raise ValueError("INVALID_CREDS")
 
-        state = parse_full_form(att_html)
-        subject_options = get_subject_options(att_html)
+            # 3. Navigate to attendance page
+            att_res = page.goto(ATTENDANCE_URL, wait_until="domcontentloaded")
+            wait_if_cloudflare(page, 10)
+            att_html = page.content()
 
-        # 4. Select program & term
-        if state.get(PROGRAM_DROPDOWN) != OLT_PROGRAM:
-            html = dropdown_postback(page, state, PROGRAM_DROPDOWN, OLT_PROGRAM)
-            opts = get_subject_options(html)
-            if opts:
-                subject_options = opts
+            if att_res and (att_res.headers.get("cf-mitigated") or att_res.status in (403, 503)):
+                raise RuntimeError(f"CLOUDFLARE_BLOCK:Attendance page blocked (HTTP {att_res.status})")
 
-        if state.get(TERM_DROPDOWN) != resolved_term:
-            html = dropdown_postback(page, state, TERM_DROPDOWN, resolved_term)
-            opts = get_subject_options(html)
-            if opts:
-                subject_options = opts
+            state = parse_full_form(att_html)
+            subject_options = get_subject_options(att_html)
 
-        # 5. Fetch each subject
-        results = {}
-        for subject in subjects:
-            resolved_val, matched = resolve_subject_value(subject, subject_options)
-            candidates = (
-                [str(resolved_val)]
-                if matched
-                else list(dict.fromkeys([str(resolved_val), str(resolved_val).strip(), str(resolved_val).strip() + " "]))
-            )
-            attendance_data = None
-            for candidate in candidates:
-                dropdown_postback(page, state, SUBJECT_DROPDOWN, candidate)
-                section_html = dropdown_postback(page, state, SECTION_DROPDOWN, clean_section)
-                attendance_data = extract_attendance(section_html, username)
-                if attendance_data is not None:
-                    break
-            results[subject] = attendance_data if attendance_data is not None else not_started_result()
+            # 4. Select program & term
+            if state.get(PROGRAM_DROPDOWN) != OLT_PROGRAM:
+                html = dropdown_postback(page, state, PROGRAM_DROPDOWN, OLT_PROGRAM)
+                opts = get_subject_options(html)
+                if opts:
+                    subject_options = opts
 
-        return {
-            "success": True,
-            "results": results,
-            "section": clean_section,
-            "term": resolved_term,
-        }
+            if state.get(TERM_DROPDOWN) != resolved_term:
+                html = dropdown_postback(page, state, TERM_DROPDOWN, resolved_term)
+                opts = get_subject_options(html)
+                if opts:
+                    subject_options = opts
+
+            # 5. Fetch each subject
+            results = {}
+            for subject in subjects:
+                resolved_val, matched = resolve_subject_value(subject, subject_options)
+                candidates = (
+                    [str(resolved_val)]
+                    if matched
+                    else list(dict.fromkeys([str(resolved_val), str(resolved_val).strip(), str(resolved_val).strip() + " "]))
+                )
+                attendance_data = None
+                for candidate in candidates:
+                    dropdown_postback(page, state, SUBJECT_DROPDOWN, candidate)
+                    section_html = dropdown_postback(page, state, SECTION_DROPDOWN, clean_section)
+                    attendance_data = extract_attendance(section_html, username)
+                    if attendance_data is not None:
+                        break
+                results[subject] = attendance_data if attendance_data is not None else not_started_result()
+
+            return {
+                "success": True,
+                "results": results,
+                "section": clean_section,
+                "term": resolved_term,
+            }
+    finally:
+        xvfb_proc.terminate()
+        try:
+            xvfb_proc.wait(timeout=5)
+        except Exception:
+            xvfb_proc.kill()
 
 
 @app.get("/")
