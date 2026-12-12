@@ -319,33 +319,33 @@ function App() {
     setAttendanceError('');
   }, [section, term]);
 
-  const stopProgressPolling = () => {
-    if (progressPollRef.current) {
-      clearInterval(progressPollRef.current);
-      progressPollRef.current = null;
-    }
-  };
+  // const stopProgressPolling = () => {
+  //   if (progressPollRef.current) {
+  //     clearInterval(progressPollRef.current);
+  //     progressPollRef.current = null;
+  //   }
+  // };
 
-  const startProgressPolling = () => {
-    stopProgressPolling();
+  // const startProgressPolling = () => {
+  //   stopProgressPolling();
 
-    const token = localStorage.getItem('iimt_token');
+  //   const token = localStorage.getItem('iimt_token');
 
-    progressPollRef.current = setInterval(async () => {
-      try {
-        const res = await axios.get(
-          `${API_BASE_URL}/api/attendance/progress`,
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
+  //   progressPollRef.current = setInterval(async () => {
+  //     try {
+  //       const res = await axios.get(
+  //         `${API_BASE_URL}/api/attendance/progress`,
+  //         { headers: { Authorization: `Bearer ${token}` } }
+  //       );
 
-        if (res.data) setFetchProgress(res.data);
-      } catch (err) {}
-    }, 500);
-  };
+  //       if (res.data) setFetchProgress(res.data);
+  //     } catch (err) {}
+  //   }, 50000);
+  // };
 
-  useEffect(() => {
-    return () => stopProgressPolling();
-  }, []);
+  // useEffect(() => {
+  //   return () => stopProgressPolling();
+  // }, []);
 
   const handleTabChange = (tab) => {
     setActiveTab(tab);
@@ -637,7 +637,7 @@ function App() {
 
     const sectionAtFetchTime = section;
 
-    startProgressPolling();
+    // startProgressPolling();
 
     try {
       const token = localStorage.getItem('iimt_token');
