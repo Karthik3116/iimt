@@ -214,6 +214,20 @@ function decryptText(text) {
     }
 }
 
+// Shared Playwright proxy parser (handles http://user:pass@host:port cleanly)
+function parseProxyConfig(proxyUrl) {
+    if (!proxyUrl) return undefined;
+    try {
+        const u = new URL(proxyUrl);
+        const cfg = { server: `${u.protocol}//${u.hostname}${u.port ? ':' + u.port : ''}` };
+        if (u.username) cfg.username = decodeURIComponent(u.username);
+        if (u.password) cfg.password = decodeURIComponent(u.password);
+        return cfg;
+    } catch (e) {
+        return { server: proxyUrl };
+    }
+}
+
 // --- 2. GOOGLE AUTH SETUP ---
 const GOOGLE_CLIENT_ID = '22723173918-29qq25jdlpd7kmoeuk8682p0if6vm4gb.apps.googleusercontent.com';
 const client = new OAuth2Client(GOOGLE_CLIENT_ID);
@@ -618,7 +632,8 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
             ]
         };
         // Optional proxy if Render's IP gets blocked, e.g. MHE_PROXY=http://user:pass@host:port
-        if (process.env.MHE_PROXY) launchOptions.proxy = { server: process.env.MHE_PROXY };
+        const proxy = parseProxyConfig(process.env.MHE_PROXY);
+        if (proxy) launchOptions.proxy = proxy;
 
         browser = await chromium.launch(launchOptions);
 
@@ -900,7 +915,7 @@ app.post('/api/assignments/fetch', authenticateUser, async (req, res) => {
         const status = error.code === 'BAD_CREDS' ? 400 : 500;
         return res.status(status).json({
             error: error.message,
-            debug: error.debug || undefined   // remove once it works
+            debug: error.debug || undefined
         });
     } finally {
         mheScrapeBusy = false;
@@ -909,27 +924,6 @@ app.post('/api/assignments/fetch', authenticateUser, async (req, res) => {
 
 // ============================================================
 // MCGRAW HILL BACKGROUND WATCHER
-// Runs the same scrape as the "Assignments" tab on a schedule using
-// credentials from environment variables, compares the result with the
-// last saved snapshot (stored in MongoDB so it survives restarts) and
-// emails the recipients when ANYTHING changes:
-//   - new assignment            - removed assignment
-//   - status change             - due date change
-//   - due date has PASSED while the assignment is still not submitted
-// Every assignment in the email shows "Due date passed" or the remaining time.
-//
-// Required env vars (set on Render / in .env):
-//   MHE_WATCH_USERNAME     e.g. kartheek.p26030@iimtrichy.ac.in
-//   MHE_WATCH_PASSWORD     your McGraw Hill password
-//   MHE_WATCH_SECTION_ID   e.g. 157468169
-//   BREVO_API_KEY          mail is sent over HTTPS via Brevo (works on Render FREE)
-//   MAIL_FROM_EMAIL        a sender you verified inside Brevo
-// Optional:
-//   MHE_WATCH_RECIPIENTS        comma separated (default: kartheek.p26030@iimtrichy.ac.in,sasank.p26036@iimtrichy.ac.in)
-//   MHE_WATCH_ENABLED           "false" switches the watcher off
-//   MHE_WATCH_NOTIFY_FIRST_RUN  "false" disables the one-time welcome / watch-list email
-//   MHE_WATCH_INTERVAL_MIN      minutes between checks (default 30)
-//   MAIL_FROM_NAME              display name (default: IIMT Assignment Watcher)
 // ============================================================
 
 const MHE_WATCH_ENABLED = process.env.MHE_WATCH_ENABLED !== 'false';
@@ -940,20 +934,18 @@ const MHE_WATCH_RECIPIENTS = (process.env.MHE_WATCH_RECIPIENTS || 'kartheek.p260
     .split(',')
     .map(s => s.trim())
     .filter(Boolean);
-// ON by default: every recipient gets a one-time "you've been added to the watch list" email with the current status.
 const MHE_WATCH_WELCOME_ENABLED = process.env.MHE_WATCH_NOTIFY_FIRST_RUN !== 'false';
 
 const MHE_WATCH_INTERVAL_MIN = Math.max(5, parseInt(process.env.MHE_WATCH_INTERVAL_MIN || '30', 10) || 30);
 const MHE_WATCH_INTERVAL_MS = MHE_WATCH_INTERVAL_MIN * 60 * 1000;
-const MHE_WATCH_BUSY_RETRY_MS = 5 * 60 * 1000;      // if a user scrape is running, retry in 5 min
-const MHE_WATCH_INITIAL_DELAY_MS = 90 * 1000;       // let the server + Excel cache settle first
-const MHE_WATCH_FAILURE_ALERT_AFTER = 5;            // email one alert after N consecutive failures
-const MHE_WATCH_RETRY_AFTER_FAIL_MS = 10 * 60 * 1000; // after a failed run, try again in 10 min
+const MHE_WATCH_BUSY_RETRY_MS = 5 * 60 * 1000;
+const MHE_WATCH_INITIAL_DELAY_MS = 90 * 1000;
+const MHE_WATCH_FAILURE_ALERT_AFTER = 5;
+const MHE_WATCH_RETRY_AFTER_FAIL_MS = 10 * 60 * 1000;
 
 let mheWatchConsecutiveFailures = 0;
 let mheWatchFailureAlertSent = false;
 
-// In-memory status, readable through POST /api/admin/mhe-watch/status
 const mheWatchStatus = {
     running: false,
     runs: 0,
@@ -976,7 +968,6 @@ function mheMailProviderName() {
 }
 
 async function sendMheMail(subject, htmlContent, textContent, recipients) {
-    // If no specific recipients are passed (e.g., failure alerts), fall back to the default list
     const targetRecipients = (recipients && recipients.length > 0) ? recipients : MHE_WATCH_RECIPIENTS;
     const toArray = targetRecipients.map(email => ({ email }));
 
@@ -992,7 +983,7 @@ async function sendMheMail(subject, htmlContent, textContent, recipients) {
                 {
                     sender: {
                         name: process.env.MAIL_FROM_NAME || "IIMT Assignment Watcher",
-                        email: process.env.MAIL_FROM_EMAIL || "copypasteenbl@gmail.com" // must be a verified Brevo sender
+                        email: process.env.MAIL_FROM_EMAIL || "copypasteenbl@gmail.com"
                     },
                     to: toArray,
                     subject,
@@ -1014,7 +1005,6 @@ async function sendMheMail(subject, htmlContent, textContent, recipients) {
             const status = error.response && error.response.status;
             lastDetail = error.response ? `HTTP ${status} ${JSON.stringify(error.response.data)}` : error.message;
             console.error(`[MHE-Watch] Brevo send attempt ${attempt}/3 failed: ${lastDetail}`);
-            // 4xx (except 429) = a config / payload problem, retrying will not help
             if (status && status < 500 && status !== 429) break;
             if (attempt < 3) await new Promise(r => setTimeout(r, 3000 * attempt));
         }
@@ -1022,7 +1012,6 @@ async function sendMheMail(subject, htmlContent, textContent, recipients) {
     throw new Error(`Brevo API send failed: ${lastDetail}`);
 }
 
-// Logged once at startup so problems are visible immediately
 async function verifyMailProvider() {
     if (!process.env.BREVO_API_KEY) {
         console.error('[MHE-Watch] Mail provider check FAILED: BREVO_API_KEY is not set.');
@@ -1040,14 +1029,12 @@ async function verifyMailProvider() {
     }
 }
 
-
 const escapeHtml = (s) => String(s === undefined || s === null ? '' : s)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
-// Turn the list into a stable map keyed by assignment name (duplicates get #2, #3...)
 function mheListToMap(list) {
     const map = new Map();
     const seen = {};
@@ -1060,8 +1047,6 @@ function mheListToMap(list) {
     return map;
 }
 
-// NOTE: the hash only looks at name + status + dueDate (same as before), so deploying this version
-// does NOT look like a "change" to the already-saved snapshot.
 function mheHashList(list) {
     const normalized = Array.from(mheListToMap(list).entries())
         .sort((a, b) => a[0].localeCompare(b[0]))
@@ -1094,8 +1079,6 @@ function mheComputeDiff(oldList, newList) {
     return { added, removed, statusChanged, dueChanged, nowPassed: [] };
 }
 
-// Assignments whose due date has passed and which are not submitted yet.
-// passKey includes the due date, so if the deadline is extended and later passes again, we notify again.
 function mhePassedItems(list, now = Date.now()) {
     const out = [];
     for (const [key, v] of mheListToMap(list).entries()) {
@@ -1107,7 +1090,7 @@ function mhePassedItems(list, now = Date.now()) {
 }
 
 // ------------------------------------------------------------
-// EMAIL TEMPLATE HELPERS (inline styles only, so Gmail renders them correctly)
+// EMAIL TEMPLATE HELPERS
 // ------------------------------------------------------------
 function mheStatusKey(status) {
     return String(status || 'UNKNOWN').toUpperCase().replace(/[_\s-]/g, '');
@@ -1126,11 +1109,11 @@ function mheStatusLabel(status) {
 
 function mheStatusColors(status) {
     const key = mheStatusKey(status);
-    if (['SUBMITTED', 'COMPLETE', 'COMPLETED', 'GRADED', 'DONE'].includes(key)) return { bg: '#dcfce7', fg: '#166534' };   // green
-    if (['INPROGRESS', 'STARTED', 'OPEN'].includes(key)) return { bg: '#dbeafe', fg: '#1e40af' };                          // blue
-    if (['NOTSTARTED', 'PENDING', 'NOTSUBMITTED', 'UNKNOWN'].includes(key)) return { bg: '#fef3c7', fg: '#92400e' };       // amber
-    if (['OVERDUE', 'LATE', 'PASTDUE', 'MISSED'].includes(key)) return { bg: '#fee2e2', fg: '#991b1b' };                   // red
-    return { bg: '#e5e7eb', fg: '#374151' };                                                                               // grey
+    if (['SUBMITTED', 'COMPLETE', 'COMPLETED', 'GRADED', 'DONE'].includes(key)) return { bg: '#dcfce7', fg: '#166534' };
+    if (['INPROGRESS', 'STARTED', 'OPEN'].includes(key)) return { bg: '#dbeafe', fg: '#1e40af' };
+    if (['NOTSTARTED', 'PENDING', 'NOTSUBMITTED', 'UNKNOWN'].includes(key)) return { bg: '#fef3c7', fg: '#92400e' };
+    if (['OVERDUE', 'LATE', 'PASTDUE', 'MISSED'].includes(key)) return { bg: '#fee2e2', fg: '#991b1b' };
+    return { bg: '#e5e7eb', fg: '#374151' };
 }
 
 function mheBadge(status) {
@@ -1138,7 +1121,6 @@ function mheBadge(status) {
     return `<span style="display:inline-block;padding:3px 10px;border-radius:999px;background:${c.bg};color:${c.fg};font-size:12px;font-weight:700;">${escapeHtml(mheStatusLabel(status))}</span>`;
 }
 
-// "Due date passed" (red)  |  "5h 20m left" (amber if < 24h, else blue)  |  "No due date" (grey)
 function mheDueBadge(item) {
     const info = mheDueInfo(item);
     let bg = '#e5e7eb', fg = '#374151', text = info.label;
@@ -1148,7 +1130,6 @@ function mheDueBadge(item) {
     return `<span style="display:inline-block;padding:3px 10px;border-radius:999px;background:${bg};color:${fg};font-size:12px;font-weight:700;">${escapeHtml(text)}</span>`;
 }
 
-// Human readable due date in IST (falls back to the raw string)
 function mheDueDisplay(item) {
     const ts = mheParseDue(item);
     if (ts !== null) return mheFormatIST(ts);
@@ -1295,7 +1276,6 @@ function mheBuildWelcomeEmail(list, recipients) {
     const stamp = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
     const items = list || [];
 
-    // Count assignments per status for the colored summary chips
     const counts = {};
     items.forEach(i => {
         const k = mheStatusKey(i.status);
@@ -1362,14 +1342,12 @@ function mheBuildFailureEmail(failures, errMessage) {
     };
 }
 
-// Returns 'busy' | 'skipped' | 'failed' | 'ok'
 async function runMheWatcherOnce(opts = {}) {
     if (!MHE_WATCH_USERNAME || !MHE_WATCH_PASSWORD || !MHE_WATCH_SECTION_ID) {
         console.log('[MHE-Watch] MHE_WATCH_USERNAME / MHE_WATCH_PASSWORD / MHE_WATCH_SECTION_ID not set. Watcher idle.');
         return 'skipped';
     }
 
-    // Share the same lock as the manual "Assignments" tab so two Chromium instances never run together (OOM safety)
     if (mheScrapeBusy) {
         console.log('[MHE-Watch] Another scrape is running, will retry shortly.');
         return 'busy';
@@ -1396,14 +1374,11 @@ async function runMheWatcherOnce(opts = {}) {
         const newHash = mheHashList(list);
         const previous = await MheSnapshot.findOne({ key: MHE_WATCH_SNAPSHOT_KEY });
 
-        // Safety net: an empty result after we tracked assignments is almost certainly a bad page load,
-        // not "everything was deleted". Treat it as a failure (retried in 10 min) instead of spamming a change mail.
         const prevCount = previous && Array.isArray(previous.data) ? previous.data.length : 0;
         if (list.length === 0 && prevCount > 0) {
             throw new Error(`Scrape returned 0 assignments but ${prevCount} were being tracked - ignoring this run as a bad page load.`);
         }
 
-        // ---- Who still needs the "you've been added to the watch list" email? ----
         const alreadyNotified = opts.resendWelcome
             ? new Set()
             : new Set(((previous && previous.notifiedRecipients) || []).map(r => String(r).toLowerCase()));
@@ -1412,11 +1387,9 @@ async function runMheWatcherOnce(opts = {}) {
             : [];
         const notifiedNow = Array.from(new Set([...alreadyNotified, ...newRecipients.map(r => r.toLowerCase())]));
 
-        // Currently overdue + not submitted (used for the "due date passed" notifications)
         const currentPassed = mhePassedItems(list, now);
         const currentPassedKeys = currentPassed.map(p => p.passKey);
 
-        // 1) Save the baseline IMMEDIATELY (never depends on email working)
         if (!previous) {
             await MheSnapshot.findOneAndUpdate(
                 { key: MHE_WATCH_SNAPSHOT_KEY },
@@ -1431,7 +1404,6 @@ async function runMheWatcherOnce(opts = {}) {
             console.log(`[MHE-Watch] Baseline saved to MongoDB (${list.length} assignments).`);
         }
 
-        // 2) Welcome mail (with the current status). If it fails we remember that and retry on the next run.
         let mailError = null;
         if (newRecipients.length) {
             try {
@@ -1447,22 +1419,17 @@ async function runMheWatcherOnce(opts = {}) {
             }
         }
 
-        // First run -> baseline is already saved, done
         if (!previous) {
             if (mailError) throw mailError;
             markSuccess();
             return 'ok';
         }
 
-        // ---- What is new since the last successful run? ----
-        // Old snapshots (saved before this feature existed) silently seed the "already passed" list once, so you
-        // are not flooded with mails for deadlines that passed days ago.
         const seeding = !previous.passedInit;
         const alreadyPassed = new Set(seeding ? currentPassedKeys : (previous.passedNotified || []));
         const nowPassed = currentPassed.filter(p => !alreadyPassed.has(p.passKey)).map(p => p.item);
         const dataChanged = previous.hash !== newHash;
 
-        // Nothing to report
         if (!dataChanged && nowPassed.length === 0) {
             console.log(`[MHE-Watch] No change (${list.length} assignments).`);
             await MheSnapshot.updateOne(
@@ -1474,8 +1441,6 @@ async function runMheWatcherOnce(opts = {}) {
             return 'ok';
         }
 
-        // 3) Something changed -> build diff, send mail FIRST, only then save the new snapshot (so a failed mail is retried).
-        //    Freshly welcomed recipients already received the up-to-date list, so they are skipped here.
         const diff = mheComputeDiff(previous.data, list);
         diff.nowPassed = nowPassed;
         const changeRecipients = MHE_WATCH_RECIPIENTS.filter(r => !newRecipients.includes(r));
@@ -1505,7 +1470,6 @@ async function runMheWatcherOnce(opts = {}) {
         mheWatchStatus.lastError = error.message;
         console.error(`[MHE-Watch] Run failed (${mheWatchConsecutiveFailures} in a row): ${error.message}`, error.debug || '');
 
-        // One-time alert if the watcher keeps failing (bad password, captcha, blocked IP...)
         if (mheWatchConsecutiveFailures >= MHE_WATCH_FAILURE_ALERT_AFTER && !mheWatchFailureAlertSent) {
             try {
                 const failMail = mheBuildFailureEmail(mheWatchConsecutiveFailures, error.message);
@@ -1521,7 +1485,6 @@ async function runMheWatcherOnce(opts = {}) {
     }
 }
 
-// Wrapper that records status (used by the schedule AND the manual admin trigger)
 async function executeMheWatcherRun(trigger = 'schedule', opts = {}) {
     const started = Date.now();
     mheWatchStatus.running = true;
@@ -1543,7 +1506,6 @@ async function executeMheWatcherRun(trigger = 'schedule', opts = {}) {
     return outcome;
 }
 
-// --- Self-rescheduling loop: never overlaps. Normal interval after a good run, sooner after a busy/failed run ---
 const runMheWatcherDaemon = async () => {
     let nextDelay = MHE_WATCH_INTERVAL_MS;
     try {
@@ -1571,17 +1533,13 @@ function startMheWatcher() {
     console.log(`[MHE-Watch] Enabled. Mail provider: ${mheMailProviderName()}. First run in ${MHE_WATCH_INITIAL_DELAY_MS / 1000}s, then every ${MHE_WATCH_INTERVAL_MIN} min. Recipients: ${MHE_WATCH_RECIPIENTS.join(', ')}`);
     mheWatchStatus.nextRunAt = new Date(Date.now() + MHE_WATCH_INITIAL_DELAY_MS).toISOString();
 
-    // Check the mail setup right now so a bad config shows up in the logs immediately
     verifyMailProvider();
 
     setTimeout(runMheWatcherDaemon, MHE_WATCH_INITIAL_DELAY_MS);
 }
 
 // ------------------------------------------------------------
-// ADMIN ENDPOINTS FOR THE WATCHER (same ADMIN_PASSWORD as the admin dashboard)
-//   POST /api/admin/mhe-watch/status      {password}                      -> what is the watcher doing?
-//   POST /api/admin/mhe-watch/test-mail   {password}                      -> send a test email right now
-//   POST /api/admin/mhe-watch/run         {password, resendWelcome?: true} -> run a check right now
+// ADMIN ENDPOINTS FOR THE WATCHER & INSIGHTS
 // ------------------------------------------------------------
 const mheAdminLimiter = rateLimit({
     windowMs: 60 * 60 * 1000,
@@ -1597,15 +1555,6 @@ const mheAdminAuthorized = (req, res) => {
     return true;
 };
 
-// ------------------------------------------------------------
-// ADMIN INSIGHTS (feeds the "Pattern Engine" in Admin.jsx)
-//   POST /api/admin/insights  {password, days?: 7-90}
-// Returns the raw behaviour stream in a compact form; all the
-// modelling (sessions, segments, forecasts, anomalies...) runs in the
-// admin browser so the server stays light.
-//   events : [[unixSeconds, userIndex, nameIndex], ...]  (oldest -> newest)
-//   users  : [email, ...]          names : ["eventType|eventName", ...]
-// ------------------------------------------------------------
 const INSIGHTS_EVENT_LIMIT = 60000;
 
 app.post('/api/admin/insights', mheAdminLimiter, async (req, res) => {
@@ -1616,7 +1565,6 @@ app.post('/api/admin/insights', mheAdminLimiter, async (req, res) => {
 
         const [totalInWindow, raw, traffic] = await Promise.all([
             AnalyticsEvent.countDocuments({ timestamp: { $gte: since } }),
-            // newest first so that, if we hit the cap, we keep the most recent behaviour
             AnalyticsEvent.find({ timestamp: { $gte: since } })
                 .sort({ timestamp: -1 })
                 .limit(INSIGHTS_EVENT_LIMIT)
@@ -1714,13 +1662,12 @@ app.post('/api/admin/mhe-watch/run', mheAdminLimiter, async (req, res) => {
     if (mheScrapeBusy) {
         return res.status(429).json({ error: 'A scrape is already running. Try again in a minute.' });
     }
-    // Fire and forget: the scrape takes a minute or two. Watch the Render logs or call /status.
     executeMheWatcherRun('manual', { resendWelcome: req.body.resendWelcome === true });
     res.status(202).json({ success: true, message: 'Watcher run started. Check the Render logs or call /api/admin/mhe-watch/status.' });
 });
 
 // ============================================================
-// OLT SCRAPING ENGINE (ported from olt_attendance.py + browser recording fixes)
+// OLT SCRAPING ENGINE (Playwright-backed to bypass Cloudflare TLS/JS checks)
 // ============================================================
 
 const BASE_URL = "https://olt.iimtrichy.ac.in";
@@ -1798,50 +1745,76 @@ app.get('/api/attendance/progress', authenticateUser, (req, res) => {
 
 class OLTClient {
     constructor() {
+        this.browser = null;
+        this.context = null;
+        this.page = null;
         this.cookies = {};
-        this.client = axios.create({
-            validateStatus: () => true,
-            maxRedirects: 0,
-            timeout: 30000,
-            responseType: 'text',
-            transformResponse: [(data) => data],
-            headers: {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
-                "Accept": "*/*",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Accept-Encoding": "gzip, deflate",
-                "Connection": "keep-alive"
-            }
+    }
+
+    async init() {
+        const launchOptions = {
+            headless: true,
+            args: [
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                '--disable-gpu',
+                '--no-zygote',
+                '--disable-blink-features=AutomationControlled'
+            ]
+        };
+
+        const proxy = parseProxyConfig(process.env.OLT_PROXY || process.env.MHE_PROXY);
+        if (proxy) launchOptions.proxy = proxy;
+
+        this.browser = await chromium.launch(launchOptions);
+        this.context = await this.browser.newContext({
+            userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            viewport: { width: 1366, height: 768 },
+            locale: 'en-US',
+            timezoneId: 'Asia/Kolkata'
         });
-    }
 
-    updateCookies(headers) {
-        const setCookie = headers && headers['set-cookie'];
-        if (!setCookie) return;
-        const cookieList = Array.isArray(setCookie) ? setCookie : [setCookie];
-        cookieList.forEach(c => {
-            const cookieStr = String(c).split(';')[0];
-            const eqIndex = cookieStr.indexOf('=');
-            if (eqIndex > -1) {
-                const key = cookieStr.substring(0, eqIndex).trim();
-                const val = cookieStr.substring(eqIndex + 1).trim();
-                if (key) this.cookies[key] = val;
-            }
+        await this.context.addInitScript(() => {
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
         });
+
+        // Skip heavy media assets to save RAM, but keep JS/CSS so Cloudflare checks can run
+        await this.context.route('**/*', (route) => {
+            const type = route.request().resourceType();
+            if (['image', 'font', 'media'].includes(type)) return route.abort();
+            return route.continue();
+        });
+
+        this.page = await this.context.newPage();
+        this.page.setDefaultTimeout(35000);
     }
 
-    getCookieStr() {
-        return Object.entries(this.cookies).map(([k, v]) => `${k}=${v}`).join('; ');
+    async close() {
+        if (this.browser) {
+            await this.browser.close().catch(() => {});
+            this.browser = null;
+            this.context = null;
+            this.page = null;
+        }
     }
 
-    async get(url, headers = {}) {
-        const reqHeaders = { ...headers };
-        const cookieStr = this.getCookieStr();
-        if (cookieStr) reqHeaders['Cookie'] = cookieStr;
+    async waitIfCloudflareChallenge(maxWaitMs = 15000) {
+        const deadline = Date.now() + maxWaitMs;
+        while (Date.now() < deadline) {
+            const title = await this.page.title().catch(() => '');
+            if (!/just a moment|checking your browser/i.test(title)) return;
+            await this.page.waitForTimeout(1000);
+        }
+    }
 
-        const res = await this.client.get(url, { headers: reqHeaders });
-        this.updateCookies(res.headers);
-        return res;
+    async get(url) {
+        const res = await this.page.goto(url, { waitUntil: 'domcontentloaded' });
+        await this.waitIfCloudflareChallenge(15000);
+        const data = await this.page.content();
+        const status = res ? res.status() : 200;
+        const headers = res ? res.headers() : {};
+        return { status, headers, data };
     }
 
     async post(url, data, headers = {}) {
@@ -1850,16 +1823,32 @@ class OLTClient {
             params.append(k, v === undefined || v === null ? '' : String(v));
         }
 
-        const reqHeaders = {
-            'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
-            ...headers
+        // Only pass browser-safe headers; Chromium automatically sends Cookie, Origin, and Referer
+        const safeHeaders = {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8'
         };
-        const cookieStr = this.getCookieStr();
-        if (cookieStr) reqHeaders['Cookie'] = cookieStr;
+        if (headers['X-MicrosoftAjax']) safeHeaders['X-MicrosoftAjax'] = headers['X-MicrosoftAjax'];
+        if (headers['X-Requested-With']) safeHeaders['X-Requested-With'] = headers['X-Requested-With'];
+        if (headers['Cache-Control']) safeHeaders['Cache-Control'] = headers['Cache-Control'];
 
-        const res = await this.client.post(url, params.toString(), { headers: reqHeaders });
-        this.updateCookies(res.headers);
-        return res;
+        return await this.page.evaluate(async ({ targetUrl, bodyStr, reqHeaders }) => {
+            const resp = await fetch(targetUrl, {
+                method: 'POST',
+                credentials: 'include',
+                headers: reqHeaders,
+                body: bodyStr
+            });
+            const text = await resp.text();
+            return {
+                status: resp.status,
+                headers: {
+                    server: resp.headers.get('server') || '',
+                    'cf-ray': resp.headers.get('cf-ray') || '',
+                    'cf-mitigated': resp.headers.get('cf-mitigated') || ''
+                },
+                data: text
+            };
+        }, { targetUrl: url, bodyStr: params.toString(), reqHeaders: safeHeaders });
     }
 }
 
@@ -1867,7 +1856,7 @@ function isCloudflareBlock(res, bodyText) {
     if (!res) return false;
     if (res.headers && res.headers['cf-mitigated']) return true;
     if (res.status === 403 || res.status === 503) {
-        if (/just a moment|attention required.*cloudflare|cf-browser-verification|checking your browser/i.test(bodyText || '')) {
+        if (/just a moment|attention required.*cloudflare|cf-browser-verification|checking your browser|sorry, you have been blocked/i.test(bodyText || '')) {
             return true;
         }
         if (res.headers && String(res.headers['server'] || '').toLowerCase().includes('cloudflare')) {
@@ -1926,9 +1915,7 @@ async function dropdownPostback(client, state, field, value) {
     const headers = {
         'Cache-Control': 'no-cache',
         'X-MicrosoftAjax': 'Delta=true',
-        'X-Requested-With': 'XMLHttpRequest',
-        'Origin': BASE_URL,
-        'Referer': ATTENDANCE_URL
+        'X-Requested-With': 'XMLHttpRequest'
     };
 
     const res = await client.post(ATTENDANCE_URL, data, headers);
@@ -1970,21 +1957,18 @@ function resolveSubjectValue(subject, options) {
     const normalSubject = normalizeName(subject);
     const looseSubject = looseName(subject);
 
-    // Exact match against displayed text or submitted value.
     for (const option of options) {
         if (normalizeName(option.text) === normalSubject || normalizeName(option.value) === normalSubject) {
             return option.value;
         }
     }
 
-    // More tolerant match for punctuation or singular/plural variants.
     for (const option of options) {
         if (looseName(option.text) === looseSubject || looseName(option.value) === looseSubject) {
             return option.value;
         }
     }
 
-    // Partial match as a last resort (ignoring empty normalized labels).
     for (const option of options) {
         const optionName = looseName(option.text);
         if (optionName && (optionName.includes(looseSubject) || looseSubject.includes(optionName))) {
@@ -2004,14 +1988,12 @@ function subjectValueCandidates(resolved) {
 function extractTableHtml(responseText) {
     if (!responseText || typeof responseText !== 'string') return null;
 
-    // Prefer parsing the target table directly.
     const $ = cheerio.load(responseText);
     const table = $(`table#${OLT_TABLE_ID}`).first();
     if (table.length) {
         return $.html(table);
     }
 
-    // Fallback string slice extraction.
     const marker = `id="${OLT_TABLE_ID}"`;
     const position = responseText.indexOf(marker);
     if (position < 0) return null;
@@ -2055,7 +2037,6 @@ function extractAttendance(html, rollNo) {
     const rows = table.find('tr');
     if (rows.length < 2) return null;
 
-    // Extract class number, date, and time from table headers.
     const headerCells = $(rows[0]).find('th');
     const classes = [];
 
@@ -2081,7 +2062,6 @@ function extractAttendance(html, rollNo) {
 
     if (classes.length === 0) return NOT_STARTED_RESULT();
 
-    // Find the attendance row matching the supplied roll number.
     let userRow = null;
     const expectedRoll = String(rollNo || '').trim();
 
@@ -2098,7 +2078,6 @@ function extractAttendance(html, rollNo) {
 
     if (!userRow) return null;
 
-    // Expected columns: Roll number, name, class columns, attended, total.
     if (userRow.length < classes.length + 4) return NOT_STARTED_RESULT();
 
     const attendanceValues = [];
@@ -2117,6 +2096,12 @@ function extractAttendance(html, rollNo) {
 }
 
 async function fetchOltAttendance({ username, password, section, term = "Term-II", onProgress }) {
+    if (mheScrapeBusy) {
+        const err = new Error('Server is busy fetching data for another request. Please try again in 30 seconds.');
+        err.code = 'SERVER_BUSY';
+        throw err;
+    }
+
     const resolvedTerm = Object.prototype.hasOwnProperty.call(TERMS, term) ? term : "Term-II";
     const subjects = TERMS[resolvedTerm];
     const cleanSection = String(section || 'A').trim().toUpperCase();
@@ -2125,163 +2110,162 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
         if (typeof onProgress === 'function') onProgress(step, message, status, totalSteps);
     };
 
+    mheScrapeBusy = true;
     const client = new OLTClient();
 
-    // Step 1: Open the login page and collect ASP.NET form state.
-    report(0, 'Connecting to OLT portal…');
-    const initial = await client.get(LOGIN_URL);
-    const initialText = typeof initial.data === 'string' ? initial.data : String(initial.data || '');
+    try {
+        await client.init();
 
-    if (isCloudflareBlock(initial, initialText)) {
-        console.error('[OLT] Cloudflare blocked GET /Default.aspx:', {
-            status: initial.status,
-            cfRay: initial.headers['cf-ray'] || null
-        });
-        const err = new Error('OLT portal blocked the server request via Cloudflare.');
-        err.code = 'CLOUDFLARE_BLOCK';
-        throw err;
-    }
+        // Step 1: Open the login page and collect ASP.NET form state.
+        report(0, 'Connecting to OLT portal…');
+        const initial = await client.get(LOGIN_URL);
+        const initialText = typeof initial.data === 'string' ? initial.data : String(initial.data || '');
 
-    let state = parseFullForm(initialText);
-    if (!state.__VIEWSTATE) {
-        console.error('[OLT] Missing __VIEWSTATE on login page:', {
-            status: initial.status,
-            location: initial.headers.location || null,
-            cookies: Object.keys(client.cookies),
-            snippet: initialText.replace(/\s+/g, ' ').substring(0, 300)
-        });
-        throw new Error('Could not load OLT login form.');
-    }
-
-    // Step 2: Submit the login form (headers matched to browser recording).
-    state['ctl00$Login1$LoginView1$UserName'] = username;
-    state['ctl00$Login1$LoginView1$Password'] = password;
-    state['ctl00$Login1$TextBoxIP'] = "";
-    state['ctl00$Login1$TextBoxOTP'] = "";
-    state['ctl00$ToolkitScriptManager1'] = 'ctl00$UpdatePanel1|ctl00$Login1$LoginView1$ButtonLogin';
-    state['__EVENTTARGET'] = 'ctl00$Login1$LoginView1$ButtonLogin';
-    state['__EVENTARGUMENT'] = '';
-    state['__LASTFOCUS'] = '';
-    state['__ASYNCPOST'] = 'true';
-
-    report(1, 'Verifying your credentials…');
-    const loginRes = await client.post(LOGIN_URL, state, {
-        'Cache-Control': 'no-cache',
-        'X-MicrosoftAjax': 'Delta=true',
-        'X-Requested-With': 'XMLHttpRequest',
-        'Origin': BASE_URL,
-        'Referer': LOGIN_URL
-    });
-    const loginText = typeof loginRes.data === 'string' ? loginRes.data : String(loginRes.data || '');
-
-    if (isCloudflareBlock(loginRes, loginText)) {
-        console.error('[OLT] Cloudflare blocked login POST:', {
-            status: loginRes.status,
-            cfRay: loginRes.headers['cf-ray'] || null
-        });
-        const err = new Error('OLT portal blocked the login request via Cloudflare.');
-        err.code = 'CLOUDFLARE_BLOCK';
-        throw err;
-    }
-
-    if (!loginText.includes('pageRedirect||')) {
-        console.warn('[OLT] Login rejected:', {
-            status: loginRes.status,
-            location: loginRes.headers.location || null,
-            cfRay: loginRes.headers['cf-ray'] || null,
-            passLength: password ? password.length : 0,
-            snippet: loginText.replace(/\s+/g, ' ').substring(0, 400)
-        });
-        const err = new Error('Invalid OLT Credentials');
-        err.code = 'INVALID_CREDS';
-        throw err;
-    }
-
-    // Step 3: Open the attendance page.
-    report(2, 'Loading your attendance report…');
-    const attendanceRes = await client.get(ATTENDANCE_URL, { 'Referer': LOGIN_URL });
-    const attendanceText = typeof attendanceRes.data === 'string' ? attendanceRes.data : String(attendanceRes.data || '');
-
-    if (isCloudflareBlock(attendanceRes, attendanceText)) {
-        console.error('[OLT] Cloudflare blocked GET /SubjectAttendance:', {
-            status: attendanceRes.status,
-            cfRay: attendanceRes.headers['cf-ray'] || null
-        });
-        const err = new Error('OLT portal blocked the attendance request via Cloudflare.');
-        err.code = 'CLOUDFLARE_BLOCK';
-        throw err;
-    }
-
-    state = parseFullForm(attendanceText);
-    let subjectOptions = getSubjectOptions(attendanceText);
-
-    // Step 4: Select program and academic term.
-    if (state[PROGRAM_DROPDOWN] !== OLT_PROGRAM) {
-        const html = await dropdownPostback(client, state, PROGRAM_DROPDOWN, OLT_PROGRAM);
-        const options = getSubjectOptions(html);
-        if (options.length) subjectOptions = options;
-    }
-
-    if (state[TERM_DROPDOWN] !== resolvedTerm) {
-        const html = await dropdownPostback(client, state, TERM_DROPDOWN, resolvedTerm);
-        const options = getSubjectOptions(html);
-        if (options.length) subjectOptions = options;
-    }
-
-    console.log(`[Attendance] ${resolvedTerm} subject options:`, subjectOptions.map(o => `${o.text} => ${o.value}`));
-
-    // Step 5: Fetch each subject attendance report.
-    const results = {};
-    for (let i = 0; i < subjects.length; i++) {
-        const subject = subjects[i];
-        report(2 + i, `Fetching ${subject} (${i + 1}/${subjects.length})…`);
-
-        const subjectValue = resolveSubjectValue(subject, subjectOptions);
-        if (subjectValue !== subject) {
-            console.log(`[Attendance] "${subject}" resolved to dropdown value "${subjectValue}"`);
-        }
-
-        const candidates = subjectValueCandidates(subjectValue);
-        let attendanceData = null;
-
-        for (let attempt = 0; attempt < candidates.length; attempt++) {
-            const candidate = candidates[attempt];
-            try {
-                // Select the subject.
-                await dropdownPostback(client, state, SUBJECT_DROPDOWN, candidate);
-
-                // Select the section and retrieve the updated table.
-                const sectionHtml = await dropdownPostback(client, state, SECTION_DROPDOWN, cleanSection);
-
-                // The login username is also used as the roll number.
-                attendanceData = extractAttendance(sectionHtml, username);
-
-                if (attendanceData !== null) {
-                    break;
-                }
-
-                console.warn(`[Attendance] No data for "${subject}" (attempt ${attempt + 1}, value=${JSON.stringify(candidate)}). Response snippet: ${String(sectionHtml).replace(/\s+/g, ' ').substring(0, 200)}`);
-            } catch (subjectErr) {
-                console.error(`Request failed for ${subject} (attempt ${attempt + 1}):`, subjectErr.message);
+        let state = parseFullForm(initialText);
+        if (!state.__VIEWSTATE) {
+            const title = await client.page.title().catch(() => '');
+            const blocked = isCloudflareBlock(initial, initialText) ||
+                /attention required|just a moment|access denied|sorry, you have been blocked/i.test(title + ' ' + initialText);
+            console.error('[OLT] Login page failed to load:', {
+                status: initial.status,
+                title,
+                cfRay: initial.headers['cf-ray'] || null,
+                blocked,
+                snippet: initialText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().substring(0, 300)
+            });
+            if (blocked) {
+                const err = new Error(`Cloudflare blocked Render's IP (page title: "${title || 'Blocked'}").`);
+                err.code = 'CLOUDFLARE_BLOCK';
+                throw err;
             }
+            throw new Error('Could not load OLT login form.');
         }
 
-        results[subject] = attendanceData !== null ? attendanceData : NOT_STARTED_RESULT();
+        // Step 2: Submit the login form.
+        state['ctl00$Login1$LoginView1$UserName'] = username;
+        state['ctl00$Login1$LoginView1$Password'] = password;
+        state['ctl00$Login1$TextBoxIP'] = "";
+        state['ctl00$Login1$TextBoxOTP'] = "";
+        state['ctl00$ToolkitScriptManager1'] = 'ctl00$UpdatePanel1|ctl00$Login1$LoginView1$ButtonLogin';
+        state['__EVENTTARGET'] = 'ctl00$Login1$LoginView1$ButtonLogin';
+        state['__EVENTARGUMENT'] = '';
+        state['__LASTFOCUS'] = '';
+        state['__ASYNCPOST'] = 'true';
+
+        report(1, 'Verifying your credentials…');
+        const loginRes = await client.post(LOGIN_URL, state, {
+            'Cache-Control': 'no-cache',
+            'X-MicrosoftAjax': 'Delta=true',
+            'X-Requested-With': 'XMLHttpRequest'
+        });
+        const loginText = typeof loginRes.data === 'string' ? loginRes.data : String(loginRes.data || '');
+
+        if (isCloudflareBlock(loginRes, loginText)) {
+            console.error('[OLT] Cloudflare blocked login POST:', {
+                status: loginRes.status,
+                cfRay: loginRes.headers['cf-ray'] || null
+            });
+            const err = new Error('OLT portal blocked the login request via Cloudflare.');
+            err.code = 'CLOUDFLARE_BLOCK';
+            throw err;
+        }
+
+        if (!loginText.includes('pageRedirect||')) {
+            console.warn('[OLT] Login rejected:', {
+                status: loginRes.status,
+                cfRay: loginRes.headers['cf-ray'] || null,
+                passLength: password ? password.length : 0,
+                snippet: loginText.replace(/\s+/g, ' ').substring(0, 400)
+            });
+            const err = new Error('Invalid OLT Credentials');
+            err.code = 'INVALID_CREDS';
+            throw err;
+        }
+
+        // Step 3: Open the attendance page.
+        report(2, 'Loading your attendance report…');
+        const attendanceRes = await client.get(ATTENDANCE_URL);
+        const attendanceText = typeof attendanceRes.data === 'string' ? attendanceRes.data : String(attendanceRes.data || '');
+
+        if (isCloudflareBlock(attendanceRes, attendanceText)) {
+            console.error('[OLT] Cloudflare blocked GET /SubjectAttendance:', {
+                status: attendanceRes.status,
+                cfRay: attendanceRes.headers['cf-ray'] || null
+            });
+            const err = new Error('OLT portal blocked the attendance request via Cloudflare.');
+            err.code = 'CLOUDFLARE_BLOCK';
+            throw err;
+        }
+
+        state = parseFullForm(attendanceText);
+        let subjectOptions = getSubjectOptions(attendanceText);
+
+        // Step 4: Select program and academic term.
+        if (state[PROGRAM_DROPDOWN] !== OLT_PROGRAM) {
+            const html = await dropdownPostback(client, state, PROGRAM_DROPDOWN, OLT_PROGRAM);
+            const options = getSubjectOptions(html);
+            if (options.length) subjectOptions = options;
+        }
+
+        if (state[TERM_DROPDOWN] !== resolvedTerm) {
+            const html = await dropdownPostback(client, state, TERM_DROPDOWN, resolvedTerm);
+            const options = getSubjectOptions(html);
+            if (options.length) subjectOptions = options;
+        }
+
+        console.log(`[Attendance] ${resolvedTerm} subject options:`, subjectOptions.map(o => `${o.text} => ${o.value}`));
+
+        // Step 5: Fetch each subject attendance report.
+        const results = {};
+        for (let i = 0; i < subjects.length; i++) {
+            const subject = subjects[i];
+            report(2 + i, `Fetching ${subject} (${i + 1}/${subjects.length})…`);
+
+            const subjectValue = resolveSubjectValue(subject, subjectOptions);
+            if (subjectValue !== subject) {
+                console.log(`[Attendance] "${subject}" resolved to dropdown value "${subjectValue}"`);
+            }
+
+            const candidates = subjectValueCandidates(subjectValue);
+            let attendanceData = null;
+
+            for (let attempt = 0; attempt < candidates.length; attempt++) {
+                const candidate = candidates[attempt];
+                try {
+                    await dropdownPostback(client, state, SUBJECT_DROPDOWN, candidate);
+                    const sectionHtml = await dropdownPostback(client, state, SECTION_DROPDOWN, cleanSection);
+                    attendanceData = extractAttendance(sectionHtml, username);
+
+                    if (attendanceData !== null) {
+                        break;
+                    }
+
+                    console.warn(`[Attendance] No data for "${subject}" (attempt ${attempt + 1}, value=${JSON.stringify(candidate)}). Response snippet: ${String(sectionHtml).replace(/\s+/g, ' ').substring(0, 200)}`);
+                } catch (subjectErr) {
+                    console.error(`Request failed for ${subject} (attempt ${attempt + 1}):`, subjectErr.message);
+                }
+            }
+
+            results[subject] = attendanceData !== null ? attendanceData : NOT_STARTED_RESULT();
+        }
+
+        const hasAnyRecord = Object.values(results).some(sub => sub.total > 0);
+        report(
+            totalSteps,
+            hasAnyRecord ? 'Done!' : 'Finished, but no matching records were found.',
+            'done'
+        );
+
+        return {
+            success: true,
+            results,
+            section: cleanSection,
+            term: resolvedTerm
+        };
+    } finally {
+        await client.close();
+        mheScrapeBusy = false;
     }
-
-    const hasAnyRecord = Object.values(results).some(sub => sub.total > 0);
-    report(
-        totalSteps,
-        hasAnyRecord ? 'Done!' : 'Finished, but no matching records were found.',
-        'done'
-    );
-
-    return {
-        success: true,
-        results,
-        section: cleanSection,
-        term: resolvedTerm
-    };
 }
 
 app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
@@ -2329,6 +2313,9 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
         clearAttendanceProgressSoon(userId);
         return res.json(output);
     } catch (error) {
+        if (error.code === 'SERVER_BUSY') {
+            return res.status(429).json({ error: error.message });
+        }
         if (error.code === 'INVALID_CREDS') {
             setAttendanceProgress(userId, 0, 'Invalid OLT credentials.', 'error', totalSteps);
             clearAttendanceProgressSoon(userId);
@@ -2669,14 +2656,12 @@ const updateCache = async () => {
 
             buffer = Buffer.from(response.data, 'base64');
 
-            // Explicit Memory Clean: Dump large base64 string from RAM immediately
             response.data = null;
             response = null;
 
             workbook = new ExcelJS.Workbook();
             await workbook.xlsx.load(buffer);
 
-            // Explicit Memory Clean: Dump buffer from RAM immediately after parsing
             buffer = null;
 
             const newCache = {};
@@ -2685,7 +2670,6 @@ const updateCache = async () => {
                 if (data) newCache[sec] = data;
             }
 
-            // Explicit Memory Clean: Dump the massive workbook tree from RAM immediately
             workbook = null;
 
             globalCache = newCache;
@@ -2696,7 +2680,6 @@ const updateCache = async () => {
             console.error("[Cache Error] Failed to update:", error.message);
             throw error;
         } finally {
-            // Failsafe: Ensure heavy objects are forcefully dereferenced even if extraction crashes
             response = null;
             buffer = null;
             workbook = null;
@@ -2709,19 +2692,16 @@ const updateCache = async () => {
     return activeFetchPromise;
 };
 
-// --- SAFE DAEMON: Never overlaps, completely safe from OOM ---
 const runBackgroundDaemon = async () => {
     try {
         await updateCache();
     } catch (e) {
         console.error("Daemon error:", e.message);
     } finally {
-        // Wait strictly configured time AFTER the previous run finishes and memory is cleared
         setTimeout(runBackgroundDaemon, CACHE_TTL_MS);
     }
 };
 
-// --- REFACTORED ENDPOINT: ETag Caching for Massive Bandwidth Savings ---
 app.get('/api/timetable/:section', authenticateUser, async (req, res) => {
     const section = req.params.section.toUpperCase();
     const forceRefresh = req.query.force === 'true';
@@ -2733,30 +2713,23 @@ app.get('/api/timetable/:section', authenticateUser, async (req, res) => {
     });
 
     try {
-        // 1. If user forces a refresh via the Sync button
         if (forceRefresh) {
             await updateCache();
             return res.json({ ...globalCache[section], meta: buildMeta() });
         }
 
-        // 2. Return instantly from RAM, leveraging HTTP ETags to save Bandwidth
         if (globalCache[section]) {
-            // Use lastFetchTime as a strict version identifier
             const eTag = `W/"${lastFetchTime}"`;
             res.setHeader('ETag', eTag);
-
-            // Let the browser confidently hold this data for 1 minute before even bothering the server again
             res.setHeader('Cache-Control', 'public, max-age=60');
 
             if (req.headers['if-none-match'] === eTag) {
-                // Return 304 (Not Modified). This saves transferring the 100kb+ JSON payload entirely.
                 return res.status(304).end();
             }
 
             return res.json({ ...globalCache[section], meta: buildMeta() });
         }
 
-        // 3. First boot only: If server just woke up and RAM is completely empty, user waits.
         console.log(`[Cache] Empty memory. User must wait for initial download.`);
         await updateCache();
 
@@ -2769,7 +2742,6 @@ app.get('/api/timetable/:section', authenticateUser, async (req, res) => {
         }
 
     } catch (error) {
-        // Last-resort fallback to serve stale data if background update crashes during a boot
         if (globalCache[section]) {
             return res.json({ ...globalCache[section], meta: buildMeta() });
         }
@@ -2782,7 +2754,6 @@ app.get('/api/timetable/:section', authenticateUser, async (req, res) => {
 // ============================================================
 
 const PORT = process.env.PORT || 5000;
-// Set this to your external production URL
 const PING_URL = process.env.PING_URL || `https://iimt-7iy6.onrender.com`;
 let pingCount = 0;
 
@@ -2801,13 +2772,8 @@ const PING_INTERVAL_MS = 240000;
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
 
-    // Starts the safe background parsing loop
     runBackgroundDaemon();
-
-    // Starts the McGraw Hill assignment watcher (emails on change / due date passed)
     startMheWatcher();
-
-    // Keeps the instance alive
     setInterval(pingServer, PING_INTERVAL_MS);
 });
 
