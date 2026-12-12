@@ -34,7 +34,7 @@ const OLT_TABLE_ID = 'ctl00_Main_AttendanceReport_GridViewAttendanceMerged';
 
 const DEFAULT_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    'Accept': '*/*',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'en-IN,en-US;q=0.9,en;q=0.8'
 };
 
@@ -66,18 +66,52 @@ class OltHttpClient {
         return Object.entries(this.cookies).map(([k, v]) => `${k}=${v}`).join('; ');
     }
 
-    async get(url, extraHeaders = {}) {
-        const headers = { ...DEFAULT_HEADERS, ...extraHeaders };
-        const cookie = this.cookieHeader();
-        if (cookie) headers.Cookie = cookie;
-
-        const res = await fetch(url, { method: 'GET', headers, redirect: 'manual' });
-        this.updateCookies(res.headers);
-        const text = await res.text();
-        return { status: res.status, headers: res.headers, data: text };
+    async requestWithTimeout(url, options, timeoutMs = 12000) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            return await fetch(url, { ...options, signal: controller.signal });
+        } catch (err) {
+            if (err && err.name === 'AbortError') {
+                const timeoutErr = new Error(`Timed out after ${timeoutMs}ms reaching ${url}`);
+                timeoutErr.code = 'OLT_TIMEOUT';
+                throw timeoutErr;
+            }
+            throw err;
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
-    async post(url, formObj, extraHeaders = {}) {
+    async get(url, extraHeaders = {}, timeoutMs = 12000) {
+        let currentUrl = url;
+        for (let hop = 0; hop < 5; hop++) {
+            const headers = { ...DEFAULT_HEADERS, ...extraHeaders };
+            const cookie = this.cookieHeader();
+            if (cookie) headers.Cookie = cookie;
+
+            const res = await this.requestWithTimeout(
+                currentUrl,
+                { method: 'GET', headers, redirect: 'manual' },
+                timeoutMs
+            );
+            this.updateCookies(res.headers);
+
+            if ([301, 302, 303, 307, 308].includes(res.status)) {
+                const location = res.headers.get('location');
+                if (location) {
+                    currentUrl = new URL(location, currentUrl).toString();
+                    continue;
+                }
+            }
+
+            const text = await res.text();
+            return { status: res.status, headers: res.headers, data: text, finalUrl: currentUrl };
+        }
+        throw new Error(`Too many redirects while fetching ${url}`);
+    }
+
+    async post(url, formObj, extraHeaders = {}, timeoutMs = 12000) {
         const params = new URLSearchParams();
         for (const [k, v] of Object.entries(formObj || {})) {
             params.append(k, v === undefined || v === null ? '' : String(v));
@@ -85,18 +119,23 @@ class OltHttpClient {
 
         const headers = {
             ...DEFAULT_HEADERS,
+            'Accept': '*/*',
             'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
             ...extraHeaders
         };
         const cookie = this.cookieHeader();
         if (cookie) headers.Cookie = cookie;
 
-        const res = await fetch(url, {
-            method: 'POST',
-            headers,
-            body: params.toString(),
-            redirect: 'manual'
-        });
+        const res = await this.requestWithTimeout(
+            url,
+            {
+                method: 'POST',
+                headers,
+                body: params.toString(),
+                redirect: 'manual'
+            },
+            timeoutMs
+        );
         this.updateCookies(res.headers);
         const text = await res.text();
         return { status: res.status, headers: res.headers, data: text };
@@ -165,7 +204,14 @@ async function dropdownPostback(client, state, field, value) {
         'X-Requested-With': 'XMLHttpRequest',
         'Origin': BASE_URL,
         'Referer': ATTENDANCE_URL
-    });
+    }, 10000);
+
+    if (isCloudflareBlock(res, res.data)) {
+        const err = new Error(`Cloudflare blocked dropdown POST from Mumbai (HTTP ${res.status}, ray: ${res.headers.get('cf-ray') || 'n/a'})`);
+        err.code = 'CLOUDFLARE_BLOCK';
+        throw err;
+    }
+
     updateState(state, res.data);
     state[field] = value;
     return res.data;
@@ -191,21 +237,21 @@ const normalizeName = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g,
 const looseName = (s) => normalizeName(s).replace(/s/g, '');
 
 function resolveSubjectValue(subject, options) {
-    if (!options || !options.length) return subject;
+    if (!options || !options.length) return { value: subject, matched: false };
     const norm = normalizeName(subject);
     const loose = looseName(subject);
 
     for (const o of options) {
-        if (normalizeName(o.text) === norm || normalizeName(o.value) === norm) return o.value;
+        if (normalizeName(o.text) === norm || normalizeName(o.value) === norm) return { value: o.value, matched: true };
     }
     for (const o of options) {
-        if (looseName(o.text) === loose || looseName(o.value) === loose) return o.value;
+        if (looseName(o.text) === loose || looseName(o.value) === loose) return { value: o.value, matched: true };
     }
     for (const o of options) {
         const optName = looseName(o.text);
-        if (optName && (optName.includes(loose) || loose.includes(optName))) return o.value;
+        if (optName && (optName.includes(loose) || loose.includes(optName))) return { value: o.value, matched: true };
     }
-    return subject;
+    return { value: subject, matched: false };
 }
 
 function extractAttendance(html, rollNo) {
@@ -264,6 +310,10 @@ function extractAttendance(html, rollNo) {
 }
 
 export default async function handler(req, res) {
+    const startedAt = Date.now();
+    const elapsed = () => `${Date.now() - startedAt}ms`;
+    let currentStep = 'init';
+
     if (req.method !== 'POST') {
         return res.status(405).json({ error: 'Method not allowed' });
     }
@@ -287,7 +337,10 @@ export default async function handler(req, res) {
 
     try {
         // 1. Open login page
-        const initial = await client.get(LOGIN_URL);
+        currentStep = 'GET login page';
+        const initial = await client.get(LOGIN_URL, {}, 12000);
+        console.log(`[OLT-Relay] Step 1 (${currentStep}): HTTP ${initial.status} in ${elapsed()} ray=${initial.headers.get('cf-ray') || 'n/a'}`);
+
         if (isCloudflareBlock(initial, initial.data)) {
             return res.status(502).json({
                 code: 'CLOUDFLARE_BLOCK',
@@ -297,10 +350,14 @@ export default async function handler(req, res) {
 
         let state = parseFullForm(initial.data);
         if (!state.__VIEWSTATE) {
-            return res.status(502).json({ error: 'Could not load OLT login form.' });
+            return res.status(502).json({
+                code: 'RELAY_ERROR',
+                error: `OLT login form missing __VIEWSTATE (HTTP ${initial.status}, finalUrl: ${initial.finalUrl})`
+            });
         }
 
         // 2. Submit login
+        currentStep = 'POST login';
         state['ctl00$Login1$LoginView1$UserName'] = username;
         state['ctl00$Login1$LoginView1$Password'] = password;
         state['ctl00$Login1$TextBoxIP'] = '';
@@ -317,7 +374,9 @@ export default async function handler(req, res) {
             'X-Requested-With': 'XMLHttpRequest',
             'Origin': BASE_URL,
             'Referer': LOGIN_URL
-        });
+        }, 12000);
+
+        console.log(`[OLT-Relay] Step 2 (${currentStep}): HTTP ${loginRes.status} in ${elapsed()} ray=${loginRes.headers.get('cf-ray') || 'n/a'}`);
 
         if (isCloudflareBlock(loginRes, loginRes.data)) {
             return res.status(502).json({
@@ -331,11 +390,22 @@ export default async function handler(req, res) {
         }
 
         // 3. Load attendance page
-        const attRes = await client.get(ATTENDANCE_URL, { Referer: LOGIN_URL });
+        currentStep = 'GET attendance page';
+        const attRes = await client.get(ATTENDANCE_URL, { Referer: LOGIN_URL }, 12000);
+        console.log(`[OLT-Relay] Step 3 (${currentStep}): HTTP ${attRes.status} in ${elapsed()} finalUrl=${attRes.finalUrl}`);
+
+        if (isCloudflareBlock(attRes, attRes.data)) {
+            return res.status(502).json({
+                code: 'CLOUDFLARE_BLOCK',
+                error: `Cloudflare blocked attendance page from Mumbai (HTTP ${attRes.status}, ray: ${attRes.headers.get('cf-ray') || 'n/a'})`
+            });
+        }
+
         state = parseFullForm(attRes.data);
         let subjectOptions = getSubjectOptions(attRes.data);
 
         // 4. Select program & term
+        currentStep = 'POST program/term dropdown';
         if (state[PROGRAM_DROPDOWN] !== OLT_PROGRAM) {
             const html = await dropdownPostback(client, state, PROGRAM_DROPDOWN, OLT_PROGRAM);
             const opts = getSubjectOptions(html);
@@ -346,14 +416,24 @@ export default async function handler(req, res) {
             const opts = getSubjectOptions(html);
             if (opts.length) subjectOptions = opts;
         }
+        console.log(`[OLT-Relay] Step 4 (${currentStep}): ${subjectOptions.length} subject options in ${elapsed()}`);
 
-        // 5. Fetch each subject
+        // 5. Fetch each subject (guard against 60s Vercel hard timeout)
         const results = {};
         for (const subject of subjects) {
-            const resolved = resolveSubjectValue(subject, subjectOptions);
-            const candidates = [...new Set([String(resolved), String(resolved).trim(), `${String(resolved).trim()} `])];
-            let data = null;
+            if (Date.now() - startedAt > 50000) {
+                console.warn(`[OLT-Relay] Stopping early at ${elapsed()} to avoid 60s timeout`);
+                results[subject] = { classes: [], attended: 0, total: 0, percentage: null, notStarted: true };
+                continue;
+            }
 
+            currentStep = `subject: ${subject}`;
+            const { value: resolved, matched } = resolveSubjectValue(subject, subjectOptions);
+            const candidates = matched
+                ? [String(resolved)]
+                : [...new Set([String(resolved), String(resolved).trim(), `${String(resolved).trim()} `])];
+
+            let data = null;
             for (const candidate of candidates) {
                 await dropdownPostback(client, state, SUBJECT_DROPDOWN, candidate);
                 const sectionHtml = await dropdownPostback(client, state, SECTION_DROPDOWN, cleanSection);
@@ -364,8 +444,14 @@ export default async function handler(req, res) {
             results[subject] = data || { classes: [], attended: 0, total: 0, percentage: null, notStarted: true };
         }
 
+        console.log(`[OLT-Relay] Completed all subjects in ${elapsed()}`);
         return res.status(200).json({ success: true, results, section: cleanSection, term: resolvedTerm });
     } catch (err) {
-        return res.status(500).json({ error: err.message || 'Relay failed' });
+        console.error(`[OLT-Relay] Error at "${currentStep}" (${elapsed()}):`, err.message);
+        const code = err.code || 'RELAY_ERROR';
+        return res.status(502).json({
+            code,
+            error: `Mumbai relay failed at "${currentStep}": ${err.message}`
+        });
     }
 }
