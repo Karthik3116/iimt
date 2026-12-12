@@ -2032,7 +2032,88 @@ function extractAttendance(html, rollNo) {
     return { classes: attendanceValues, attended, total, percentage };
 }
 
+// ------------------------------------------------------------
+// OLT LOGIN HELPER (NEW)
+// Returns { ok: true, client } or { ok: false, reason, status, passLen, detail }
+// reason: 'NO_FORM' | 'OTP' | 'REJECTED'
+// ------------------------------------------------------------
+const stripHtml = (s) => String(s || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 
+async function attemptOltLogin(username, password, ipValue) {
+    const oltClient = new OLTClient();
+
+    // Load the login page, following redirects manually (maxRedirects is 0)
+    let url = LOGIN_URL;
+    let initial = null;
+    for (let i = 0; i < 5; i++) {
+        initial = await oltClient.get(url, { 'Referer': LOGIN_URL });
+        if (initial.status >= 300 && initial.status < 400 && initial.headers.location) {
+            url = new URL(initial.headers.location, url).toString();
+            continue;
+        }
+        break;
+    }
+
+    const initialHtml = String(initial.data || '');
+    const state = parseFullForm(initialHtml);
+
+    if (!state.__VIEWSTATE) {
+        return {
+            ok: false,
+            reason: 'NO_FORM',
+            status: initial.status,
+            passLen: password.length,
+            detail: stripHtml(initialHtml).substring(0, 300)
+        };
+    }
+
+    state['ctl00$Login1$LoginView1$UserName'] = username;
+    state['ctl00$Login1$LoginView1$Password'] = password;
+    state['ctl00$Login1$TextBoxIP'] = ipValue;
+    state['ctl00$Login1$TextBoxOTP'] = '';
+    state['ctl00$ToolkitScriptManager1'] = 'ctl00$UpdatePanel1|ctl00$Login1$LoginView1$ButtonLogin';
+    state['__EVENTTARGET'] = 'ctl00$Login1$LoginView1$ButtonLogin';
+    state['__EVENTARGUMENT'] = '';
+    state['__LASTFOCUS'] = '';
+    state['__ASYNCPOST'] = 'true';
+
+    const loginRes = await oltClient.post(LOGIN_URL, state, {
+        'X-MicrosoftAjax': 'Delta=true',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Cache-Control': 'no-cache',
+        'Referer': LOGIN_URL
+    });
+    const text = String(loginRes.data || '');
+
+    if (text.includes('pageRedirect||')) {
+        return { ok: true, client: oltClient };
+    }
+
+    // The OTP panel exists in the HTML of every login response (hidden),
+    // so only treat it as "OTP required" if the response mentions it and
+    // there is no sign of a bad-credentials message.
+    const ajaxErr = (text.match(/\|error\|\d+\|([^|]*)\|/) || [])[1] || '';
+    const mentionsOtp = /TextBoxOTP/.test(text) && /Two-Factor|Authenticator/i.test(text);
+    const visibleText = stripHtml(text);
+    const looksLikeBadCreds = /invalid|incorrect|wrong|not valid|failed|does not match/i.test(visibleText);
+
+    return {
+        ok: false,
+        reason: (mentionsOtp && !looksLikeBadCreds) ? 'OTP' : 'REJECTED',
+        status: loginRes.status,
+        passLen: password.length,
+        detail: `${ajaxErr ? 'ajaxErr=' + ajaxErr + ' ' : ''}${visibleText.substring(0, 400)}`
+    };
+}
+
+// ------------------------------------------------------------
+// ATTENDANCE FETCH ROUTE (UPDATED)
+// ------------------------------------------------------------
 app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
     const userId = req.user.id;
     try {
@@ -2040,20 +2121,21 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
         if (!user || !user.oltUsername || !user.oltPassword) {
             return res.status(400).json({ error: 'No credentials saved' });
         }
-        
-        const username = user.oltUsername;
+
+        const username = String(user.oltUsername).trim();
         const section = user.defaultSection || 'A';
         const term = req.body.term || user.defaultTerm || 'Term-II';
-        const subjects = TERMS[term] || TERMS["Term-II"];
+        const subjects = TERMS[term] || TERMS['Term-II'];
         const totalSteps = subjects.length + 2;
 
         let password;
         try {
             const decrypted = decryptTextDetailed(user.oltPassword);
-            password = decrypted.plaintext;
+            password = String(decrypted.plaintext || '').trim();
             if (decrypted.migrated) {
                 User.findByIdAndUpdate(userId, { oltPassword: encryptText(password) }).catch(() => {});
             }
+            if (!password) throw new Error('Empty password after decrypt');
         } catch (err) {
             setAttendanceProgress(userId, 0, 'Saved credentials could not be read.', 'error', totalSteps);
             clearAttendanceProgressSoon(userId);
@@ -2064,34 +2146,49 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
         }
 
         setAttendanceProgress(userId, 0, 'Connecting to OLT portal…', 'in_progress', totalSteps);
-
-        const client = new OLTClient();
-        const initial = await client.get(LOGIN_URL);
-        const state = parseFullForm(initial.data);
-
-        state['ctl00$Login1$LoginView1$UserName'] = username;
-        state['ctl00$Login1$LoginView1$Password'] = password;
-        state['ctl00$Login1$TextBoxIP'] = "";
-        state['ctl00$Login1$TextBoxOTP'] = "";
-        state['ctl00$ToolkitScriptManager1'] = `ctl00$UpdatePanel1|ctl00$Login1$LoginView1$ButtonLogin`;
-        state['__EVENTTARGET'] = 'ctl00$Login1$LoginView1$ButtonLogin';
-        state['__EVENTARGUMENT'] = '';
-        state['__LASTFOCUS'] = '';
-        state['__ASYNCPOST'] = 'true';
-
         setAttendanceProgress(userId, 1, 'Verifying your credentials…', 'in_progress', totalSteps);
-        const loginRes = await client.post(LOGIN_URL, state, { 'X-MicrosoftAjax': 'Delta=true', 'Referer': LOGIN_URL });
-        const text = loginRes.data;
 
-        if (!text.includes('pageRedirect||')) {
-            setAttendanceProgress(userId, 0, 'Invalid OLT credentials.', 'error', totalSteps);
-            clearAttendanceProgressSoon(userId);
-            return res.status(400).json({ error: 'Invalid OLT Credentials' });
+        // Try empty IP first (old behaviour), then a private IP like the browser's WebRTC trick would send
+        const ipAttempts = ['', '192.168.1.10'];
+        let result = null;
+
+        for (const ip of ipAttempts) {
+            try {
+                result = await attemptOltLogin(username, password, ip);
+            } catch (e) {
+                result = { ok: false, reason: 'NETWORK', status: 0, passLen: password.length, detail: e.message };
+            }
+            if (result.ok) break;
+
+            console.log(`[Attendance] Login FAILED user=${username} ip="${ip}" reason=${result.reason} status=${result.status} passLen=${result.passLen} detail="${result.detail}"`);
+
+            // No point retrying if the page itself is blocked or OTP is required
+            if (result.reason === 'NO_FORM' || result.reason === 'OTP' || result.reason === 'NETWORK') break;
         }
 
-        return await completeScrape(client, section, username, res, userId, term, subjects, totalSteps);
+        if (!result.ok) {
+            setAttendanceProgress(userId, 0, 'Login failed.', 'error', totalSteps);
+            clearAttendanceProgressSoon(userId);
+
+            let message;
+            let code = 400;
+            if (result.reason === 'NO_FORM') {
+                code = 502;
+                message = `OLT login page did not load properly (HTTP ${result.status}). The server IP may be blocked by OLT/Cloudflare.`;
+            } else if (result.reason === 'NETWORK') {
+                code = 502;
+                message = 'Could not reach the OLT portal. Please try again in a minute.';
+            } else if (result.reason === 'OTP') {
+                message = 'OLT is asking for a Google Authenticator OTP. Automatic sync cannot log in with 2FA enabled.';
+            } else {
+                message = `OLT rejected the login (HTTP ${result.status}). Check Roll Number and DOB (DDMMYYYY).`;
+            }
+            return res.status(code).json({ error: message, reason: result.reason });
+        }
+
+        return await completeScrape(result.client, section, username, res, userId, term, subjects, totalSteps);
     } catch (error) {
-        console.error(error);
+        console.error('[Attendance] Fatal error:', error);
         setAttendanceProgress(userId, 0, 'Error connecting to OLT portal.', 'error', 8);
         clearAttendanceProgressSoon(userId);
         res.status(500).json({ error: 'Error connecting to OLT portal' });
@@ -3568,7 +3665,7 @@ app.listen(PORT, () => {
 // const MHE_WATCH_WELCOME_ENABLED = process.env.MHE_WATCH_NOTIFY_FIRST_RUN !== 'false';
 
 // const MHE_WATCH_INTERVAL_MIN = Math.max(5, parseInt(process.env.MHE_WATCH_INTERVAL_MIN || '30', 10) || 30);
-// const MHE_WATCH_INTERVAL_MS = MHE_WATCH_INTERVAL_MIN * 30 * 1000;
+// const MHE_WATCH_INTERVAL_MS = MHE_WATCH_INTERVAL_MIN * 60 * 1000;
 // const MHE_WATCH_BUSY_RETRY_MS = 5 * 60 * 1000;      // if a user scrape is running, retry in 5 min
 // const MHE_WATCH_INITIAL_DELAY_MS = 90 * 1000;       // let the server + Excel cache settle first
 // const MHE_WATCH_FAILURE_ALERT_AFTER = 5;            // email one alert after N consecutive failures
@@ -4220,6 +4317,73 @@ app.listen(PORT, () => {
 //     }
 //     return true;
 // };
+
+// // ------------------------------------------------------------
+// // ADMIN INSIGHTS (feeds the "Pattern Engine" in Admin.jsx)
+// //   POST /api/admin/insights  {password, days?: 7-90}
+// // Returns the raw behaviour stream in a compact form; all the
+// // modelling (sessions, segments, forecasts, anomalies...) runs in the
+// // admin browser so the server stays light.
+// //   events : [[unixSeconds, userIndex, nameIndex], ...]  (oldest -> newest)
+// //   users  : [email, ...]          names : ["eventType|eventName", ...]
+// // ------------------------------------------------------------
+// const INSIGHTS_EVENT_LIMIT = 60000;
+
+// app.post('/api/admin/insights', mheAdminLimiter, async (req, res) => {
+//     if (!mheAdminAuthorized(req, res)) return;
+//     try {
+//         const days = Math.min(Math.max(parseInt(req.body.days, 10) || 30, 7), 90);
+//         const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+
+//         const [totalInWindow, raw, traffic] = await Promise.all([
+//             AnalyticsEvent.countDocuments({ timestamp: { $gte: since } }),
+//             // newest first so that, if we hit the cap, we keep the most recent behaviour
+//             AnalyticsEvent.find({ timestamp: { $gte: since } })
+//                 .sort({ timestamp: -1 })
+//                 .limit(INSIGHTS_EVENT_LIMIT)
+//                 .select('userEmail eventType eventName timestamp -_id')
+//                 .lean(),
+//             TrafficLog.aggregate([
+//                 { $match: { timestamp: { $gte: since } } },
+//                 { $group: { _id: { $dateToString: { format: "%Y-%m-%dT%H", date: "$timestamp", timezone: "Asia/Kolkata" } }, hits: { $sum: 1 } } },
+//                 { $sort: { _id: 1 } }
+//             ])
+//         ]);
+
+//         const users = [];
+//         const userIdx = new Map();
+//         const names = [];
+//         const nameIdx = new Map();
+
+//         const events = [];
+//         for (let i = raw.length - 1; i >= 0; i--) {
+//             const e = raw[i];
+//             if (!e.userEmail || !e.timestamp) continue;
+//             let u = userIdx.get(e.userEmail);
+//             if (u === undefined) { u = users.length; users.push(e.userEmail); userIdx.set(e.userEmail, u); }
+//             const nameKey = `${e.eventType || 'interaction'}|${e.eventName || 'unknown'}`;
+//             let n = nameIdx.get(nameKey);
+//             if (n === undefined) { n = names.length; names.push(nameKey); nameIdx.set(nameKey, n); }
+//             events.push([Math.floor(new Date(e.timestamp).getTime() / 1000), u, n]);
+//         }
+
+//         res.json({
+//             success: true,
+//             days,
+//             since,
+//             serverTime: new Date().toISOString(),
+//             totalInWindow,
+//             truncated: totalInWindow > INSIGHTS_EVENT_LIMIT,
+//             users,
+//             names,
+//             events,
+//             traffic: traffic.map(t => ({ hour: t._id, hits: t.hits }))
+//         });
+//     } catch (error) {
+//         console.error('[Admin Insights] Error:', error);
+//         res.status(500).json({ error: 'Server error building insights.' });
+//     }
+// });
 
 // app.post('/api/admin/mhe-watch/status', mheAdminLimiter, async (req, res) => {
 //     if (!mheAdminAuthorized(req, res)) return;
@@ -5212,7 +5376,3 @@ app.listen(PORT, () => {
 //     // Keeps the instance alive
 //     setInterval(pingServer, PING_INTERVAL_MS);
 // });
-
-
-
-
