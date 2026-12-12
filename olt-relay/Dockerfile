@@ -18,15 +18,18 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && python -m playwright install-deps firefox \
     && rm -rf /var/lib/apt/lists/*
 
-# Run as UID 1000 so the image works on both Render and Hugging Face Spaces
-RUN useradd -m -u 1000 appuser
+# Create UID 1000 user and allow it to install fpgen's model data
+RUN useradd -m -u 1000 appuser \
+    && mkdir -p /usr/local/lib/python3.11/site-packages/fpgen/data \
+    && chown -R appuser:appuser /usr/local/lib/python3.11/site-packages/fpgen /usr/local/lib/python3.11/site-packages/camoufox
+
 COPY --chown=appuser:appuser app.py .
 
 USER appuser
 ENV HOME=/home/appuser \
     PATH=/home/appuser/.local/bin:$PATH
 
-# Pre-download the Camoufox Firefox binary into appuser's cache during build
+# Pre-download Camoufox, GeoIP, and the fpgen model during build
 RUN python -m camoufox fetch
 
 EXPOSE 7860
