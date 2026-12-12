@@ -1,11 +1,12 @@
+import gc
 import os
 import re
-import subprocess
 import threading
 import time
 from urllib.parse import urlencode
 
 from bs4 import BeautifulSoup
+from curl_cffi import requests as cf_requests
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -51,6 +52,10 @@ class FetchRequest(BaseModel):
     password: str
     section: str = "A"
     term: str = "Term-II"
+
+
+def log(msg: str):
+    print(f"[OLT-Relay] {msg}", flush=True)
 
 
 def parse_full_form(html: str) -> dict:
@@ -199,7 +204,143 @@ def extract_attendance(html: str, roll_no: str):
     }
 
 
-def dropdown_postback(page, state: dict, field: str, value: str) -> str:
+def is_cf_response(resp) -> bool:
+    if resp.headers.get("cf-mitigated"):
+        return True
+    if resp.status_code in (403, 503):
+        server = (resp.headers.get("server") or "").lower()
+        body = (resp.text or "").lower()
+        if "cloudflare" in server or "just a moment" in body or "attention required" in body:
+            return True
+    return False
+
+
+# ============================================================
+# TIER 1: FAST PATH VIA curl_cffi (~30 MB RAM, ~4 SECONDS)
+# ============================================================
+
+def scrape_olt_curl(username: str, password: str, section: str, term: str) -> dict:
+    resolved_term = term if term in TERMS else "Term-II"
+    subjects = TERMS[resolved_term]
+    clean_section = str(section or "A").strip().upper()
+    t0 = time.time()
+
+    session = cf_requests.Session(impersonate="firefox")
+    session.headers.update({"Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8"})
+
+    def postback(state: dict, field: str, value: str) -> str:
+        data = dict(state)
+        data[field] = value
+        data["ctl00$ToolkitScriptManager1"] = f"ctl00$UpdatePanel1|{field}"
+        data["__EVENTTARGET"] = field
+        data["__EVENTARGUMENT"] = ""
+        data["__LASTFOCUS"] = ""
+        data["__ASYNCPOST"] = "true"
+        r = session.post(
+            ATTENDANCE_URL,
+            data=data,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+                "Cache-Control": "no-cache",
+                "X-MicrosoftAjax": "Delta=true",
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": BASE_URL,
+                "Referer": ATTENDANCE_URL,
+            },
+            allow_redirects=False,
+            timeout=15,
+        )
+        if is_cf_response(r):
+            raise RuntimeError(f"CLOUDFLARE_BLOCK:curl_cffi dropdown blocked (HTTP {r.status_code}, ray: {r.headers.get('cf-ray', 'n/a')})")
+        update_state(state, r.text)
+        state[field] = value
+        return r.text
+
+    r1 = session.get(LOGIN_URL, allow_redirects=True, timeout=15)
+    log(f"curl_cffi GET login: HTTP {r1.status_code} ({time.time() - t0:.1f}s) ray={r1.headers.get('cf-ray', 'n/a')}")
+    if is_cf_response(r1):
+        raise RuntimeError(f"CLOUDFLARE_BLOCK:curl_cffi GET blocked (HTTP {r1.status_code}, ray: {r1.headers.get('cf-ray', 'n/a')})")
+
+    state = parse_full_form(r1.text)
+    if "__VIEWSTATE" not in state:
+        raise RuntimeError("curl_cffi: login form missing __VIEWSTATE")
+
+    state["ctl00$Login1$LoginView1$UserName"] = username
+    state["ctl00$Login1$LoginView1$Password"] = password
+    state["ctl00$Login1$TextBoxIP"] = ""
+    state["ctl00$Login1$TextBoxOTP"] = ""
+    state["ctl00$ToolkitScriptManager1"] = "ctl00$UpdatePanel1|ctl00$Login1$LoginView1$ButtonLogin"
+    state["__EVENTTARGET"] = "ctl00$Login1$LoginView1$ButtonLogin"
+    state["__EVENTARGUMENT"] = ""
+    state["__LASTFOCUS"] = ""
+    state["__ASYNCPOST"] = "true"
+
+    r2 = session.post(
+        LOGIN_URL,
+        data=state,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+            "Cache-Control": "no-cache",
+            "X-MicrosoftAjax": "Delta=true",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": BASE_URL,
+            "Referer": LOGIN_URL,
+        },
+        allow_redirects=False,
+        timeout=15,
+    )
+    log(f"curl_cffi POST login: HTTP {r2.status_code} ({time.time() - t0:.1f}s) ray={r2.headers.get('cf-ray', 'n/a')}")
+    if is_cf_response(r2):
+        raise RuntimeError(f"CLOUDFLARE_BLOCK:curl_cffi POST blocked (HTTP {r2.status_code}, ray: {r2.headers.get('cf-ray', 'n/a')})")
+
+    if "pageRedirect||" not in r2.text:
+        raise ValueError("INVALID_CREDS")
+
+    r3 = session.get(ATTENDANCE_URL, headers={"Referer": LOGIN_URL}, allow_redirects=True, timeout=15)
+    if is_cf_response(r3):
+        raise RuntimeError(f"CLOUDFLARE_BLOCK:curl_cffi attendance GET blocked (HTTP {r3.status_code})")
+
+    state = parse_full_form(r3.text)
+    subject_options = get_subject_options(r3.text)
+
+    if state.get(PROGRAM_DROPDOWN) != OLT_PROGRAM:
+        html = postback(state, PROGRAM_DROPDOWN, OLT_PROGRAM)
+        opts = get_subject_options(html)
+        if opts:
+            subject_options = opts
+
+    if state.get(TERM_DROPDOWN) != resolved_term:
+        html = postback(state, TERM_DROPDOWN, resolved_term)
+        opts = get_subject_options(html)
+        if opts:
+            subject_options = opts
+
+    results = {}
+    for subject in subjects:
+        resolved_val, matched = resolve_subject_value(subject, subject_options)
+        candidates = (
+            [str(resolved_val)]
+            if matched
+            else list(dict.fromkeys([str(resolved_val), str(resolved_val).strip(), str(resolved_val).strip() + " "]))
+        )
+        attendance_data = None
+        for candidate in candidates:
+            postback(state, SUBJECT_DROPDOWN, candidate)
+            section_html = postback(state, SECTION_DROPDOWN, clean_section)
+            attendance_data = extract_attendance(section_html, username)
+            if attendance_data is not None:
+                break
+        results[subject] = attendance_data if attendance_data is not None else not_started_result()
+
+    log(f"curl_cffi SUCCESS in {time.time() - t0:.1f}s")
+    return {"success": True, "results": results, "section": clean_section, "term": resolved_term}
+
+
+# ============================================================
+# TIER 2: LOW-RAM HEADLESS CAMOUFOX FALLBACK (NO XVFB)
+# ============================================================
+
+def dropdown_postback_browser(page, state: dict, field: str, value: str) -> str:
     data = dict(state)
     data[field] = value
     data["ctl00$ToolkitScriptManager1"] = f"ctl00$UpdatePanel1|{field}"
@@ -240,7 +381,7 @@ def dropdown_postback(page, state: dict, field: str, value: str) -> str:
     return res["text"]
 
 
-def wait_if_cloudflare(page, max_seconds=15):
+def wait_if_cloudflare(page, max_seconds=12):
     for _ in range(max_seconds):
         title = (page.title() or "").lower()
         if "just a moment" not in title and "attention required" not in title:
@@ -256,49 +397,36 @@ def wait_if_cloudflare(page, max_seconds=15):
         page.wait_for_timeout(1000)
 
 
-def start_xvfb(display=":99"):
-    num = display.lstrip(":")
-    for path in (f"/tmp/.X{num}-lock", f"/tmp/.X11-unix/X{num}"):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+def scrape_olt_camoufox(username: str, password: str, section: str, term: str) -> dict:
+    from camoufox.sync_api import Camoufox
 
-    proc = subprocess.Popen(
-        ["Xvfb", display, "-screen", "0", "1920x1080x24", "-ac", "-nolisten", "tcp"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    sock = f"/tmp/.X11-unix/X{num}"
-    for _ in range(40):
-        if proc.poll() is not None:
-            err = proc.stderr.read() if proc.stderr else ""
-            raise RuntimeError(f"Xvfb exited early (code {proc.returncode}): {err.strip()}")
-        if os.path.exists(sock):
-            return proc
-        time.sleep(0.1)
-    return proc
-
-
-def scrape_olt(username: str, password: str, section: str, term: str) -> dict:
     resolved_term = term if term in TERMS else "Term-II"
     subjects = TERMS[resolved_term]
     clean_section = str(section or "A").strip().upper()
+    t0 = time.time()
 
-    xvfb_proc = start_xvfb(":99")
-    os.environ["DISPLAY"] = ":99"
-
+    log("Launching low-RAM headless Camoufox fallback...")
     try:
-        from camoufox.sync_api import Camoufox
-
-        with Camoufox(headless=False, humanize=True, i_know_what_im_doing=True) as browser:
+        with Camoufox(
+            headless=True,
+            humanize=True,
+            block_images=True,
+            window=(1280, 720),
+            i_know_what_im_doing=True,
+            firefox_user_prefs={
+                "dom.ipc.processCount": 1,
+                "browser.cache.memory.enable": False,
+                "browser.cache.disk.enable": False,
+                "media.memory_cache_max_size": 0,
+                "image.mem.surfacecache.max_size_kb": 16384,
+            },
+        ) as browser:
             page = browser.new_page()
-            page.set_default_timeout(30000)
+            page.set_default_timeout(25000)
 
-            # 1. Open login page
             res = page.goto(LOGIN_URL, wait_until="domcontentloaded")
-            wait_if_cloudflare(page, 15)
+            log(f"Camoufox GET login: HTTP {res.status if res else 0} ({time.time() - t0:.1f}s)")
+            wait_if_cloudflare(page, 12)
 
             user_input = page.locator(
                 'input[name="ctl00$Login1$LoginView1$UserName"], #ctl00_Login1_LoginView1_UserName'
@@ -313,36 +441,35 @@ def scrape_olt(username: str, password: str, section: str, term: str) -> dict:
             if not user_input.is_visible():
                 status = res.status if res else 0
                 ray = res.headers.get("cf-ray") if res else "n/a"
-                raise RuntimeError(f"CLOUDFLARE_BLOCK:Login page blocked (HTTP {status}, ray: {ray})")
+                raise RuntimeError(f"CLOUDFLARE_BLOCK:Camoufox login page blocked (HTTP {status}, ray: {ray})")
 
-            # 2. Fill credentials and click Login
             user_input.click()
             user_input.fill(username)
             pass_input.click()
             pass_input.fill(password)
-            page.wait_for_timeout(400)
+            page.wait_for_timeout(300)
 
             with page.expect_response(
                 lambda r: "default.aspx" in r.url.lower() and r.request.method == "POST",
-                timeout=30000,
+                timeout=25000,
             ) as resp_info:
                 login_btn.click()
 
             login_res = resp_info.value
             login_text = login_res.text()
-            page.wait_for_timeout(1200)
+            log(f"Camoufox POST login: HTTP {login_res.status} ({time.time() - t0:.1f}s)")
+            page.wait_for_timeout(800)
 
             if login_res.headers.get("cf-mitigated") or login_res.status in (403, 503):
                 raise RuntimeError(
-                    f"CLOUDFLARE_BLOCK:Login POST blocked (HTTP {login_res.status}, ray: {login_res.headers.get('cf-ray', 'n/a')})"
+                    f"CLOUDFLARE_BLOCK:Camoufox login POST blocked (HTTP {login_res.status}, ray: {login_res.headers.get('cf-ray', 'n/a')})"
                 )
 
             if "pageRedirect||" not in login_text and "default.aspx" in page.url.lower():
                 raise ValueError("INVALID_CREDS")
 
-            # 3. Navigate to attendance page
             att_res = page.goto(ATTENDANCE_URL, wait_until="domcontentloaded")
-            wait_if_cloudflare(page, 10)
+            wait_if_cloudflare(page, 8)
             att_html = page.content()
 
             if att_res and (att_res.headers.get("cf-mitigated") or att_res.status in (403, 503)):
@@ -351,20 +478,18 @@ def scrape_olt(username: str, password: str, section: str, term: str) -> dict:
             state = parse_full_form(att_html)
             subject_options = get_subject_options(att_html)
 
-            # 4. Select program & term
             if state.get(PROGRAM_DROPDOWN) != OLT_PROGRAM:
-                html = dropdown_postback(page, state, PROGRAM_DROPDOWN, OLT_PROGRAM)
+                html = dropdown_postback_browser(page, state, PROGRAM_DROPDOWN, OLT_PROGRAM)
                 opts = get_subject_options(html)
                 if opts:
                     subject_options = opts
 
             if state.get(TERM_DROPDOWN) != resolved_term:
-                html = dropdown_postback(page, state, TERM_DROPDOWN, resolved_term)
+                html = dropdown_postback_browser(page, state, TERM_DROPDOWN, resolved_term)
                 opts = get_subject_options(html)
                 if opts:
                     subject_options = opts
 
-            # 5. Fetch each subject
             results = {}
             for subject in subjects:
                 resolved_val, matched = resolve_subject_value(subject, subject_options)
@@ -375,28 +500,20 @@ def scrape_olt(username: str, password: str, section: str, term: str) -> dict:
                 )
                 attendance_data = None
                 for candidate in candidates:
-                    dropdown_postback(page, state, SUBJECT_DROPDOWN, candidate)
-                    section_html = dropdown_postback(page, state, SECTION_DROPDOWN, clean_section)
+                    dropdown_postback_browser(page, state, SUBJECT_DROPDOWN, candidate)
+                    section_html = dropdown_postback_browser(page, state, SECTION_DROPDOWN, clean_section)
                     attendance_data = extract_attendance(section_html, username)
                     if attendance_data is not None:
                         break
                 results[subject] = attendance_data if attendance_data is not None else not_started_result()
 
-            return {
-                "success": True,
-                "results": results,
-                "section": clean_section,
-                "term": resolved_term,
-            }
+            log(f"Camoufox SUCCESS in {time.time() - t0:.1f}s")
+            return {"success": True, "results": results, "section": clean_section, "term": resolved_term}
     finally:
-        xvfb_proc.terminate()
-        try:
-            xvfb_proc.wait(timeout=5)
-        except Exception:
-            xvfb_proc.kill()
+        gc.collect()
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def health():
     return {"ok": True, "service": "olt-camoufox-relay"}
 
@@ -407,18 +524,27 @@ def olt_fetch(payload: FetchRequest, x_relay_secret: str = Header(default="")):
     if expected and x_relay_secret != expected:
         raise HTTPException(status_code=401, detail="Unauthorized relay call")
 
+    username = payload.username.strip()
+
+    # 1. Try ultra-fast, low-RAM curl_cffi first (no lock needed)
+    try:
+        data = scrape_olt_curl(username, payload.password, payload.section, payload.term)
+        return JSONResponse(status_code=200, content=data)
+    except ValueError as err:
+        if str(err) == "INVALID_CREDS":
+            return JSONResponse(status_code=400, content={"code": "INVALID_CREDS", "error": "Invalid OLT Credentials"})
+        return JSONResponse(status_code=400, content={"error": str(err)})
+    except Exception as fast_err:
+        log(f"curl_cffi failed ({fast_err}), falling back to Camoufox...")
+
+    # 2. Fall back to low-RAM headless Camoufox (serialized to stay under 512 MB RAM)
     if not browser_lock.acquire(blocking=True, timeout=60):
         return JSONResponse(
             status_code=429,
             content={"code": "SERVER_BUSY", "error": "Relay is busy with another student. Try again in 20 seconds."},
         )
     try:
-        data = scrape_olt(
-            username=payload.username.strip(),
-            password=payload.password,
-            section=payload.section,
-            term=payload.term,
-        )
+        data = scrape_olt_camoufox(username, payload.password, payload.section, payload.term)
         return JSONResponse(status_code=200, content=data)
     except ValueError as err:
         if str(err) == "INVALID_CREDS":

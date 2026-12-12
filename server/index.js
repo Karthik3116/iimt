@@ -1639,7 +1639,7 @@ app.post('/api/admin/mhe-watch/run', mheAdminLimiter, async (req, res) => {
 });
 
 // ============================================================
-// OLT ATTENDANCE ENGINE (Via Vercel Mumbai bom1 Relay)
+// OLT ATTENDANCE ENGINE (Via OLT Docker Relay)
 // ============================================================
 
 const TERMS = {
@@ -1707,18 +1707,18 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
         if (typeof onProgress === 'function') onProgress(step, message, status, totalSteps);
     };
 
-    const relayUrl = process.env.OLT_RELAY_URL || 'https://iimtrichy.vercel.app/api/olt-fetch';
-    report(1, 'Connecting to OLT portal via Mumbai relay…');
+    const relayUrl = (process.env.OLT_RELAY_URL || 'https://iimt-docker.onrender.com/api/olt-fetch').trim();
+    report(1, 'Connecting to OLT portal…');
 
     const res = await axios.post(
         relayUrl,
         { username, password, section, term: resolvedTerm },
         {
-            timeout: 55000,
+            timeout: 110000,
             validateStatus: () => true,
             headers: {
                 'Content-Type': 'application/json',
-                'x-relay-secret': process.env.OLT_RELAY_SECRET || ''
+                'x-relay-secret': (process.env.OLT_RELAY_SECRET || '').trim()
             }
         }
     );
@@ -1731,7 +1731,7 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
             error: payload.error || String(res.data || '').substring(0, 300)
         });
         const err = new Error(payload.error || `OLT relay failed (HTTP ${res.status})`);
-        err.code = payload.code || (res.status === 400 ? 'INVALID_CREDS' : 'CLOUDFLARE_BLOCK');
+        err.code = payload.code || (res.status === 400 ? 'INVALID_CREDS' : res.status === 429 ? 'SERVER_BUSY' : 'RELAY_ERROR');
         throw err;
     }
 
@@ -1791,6 +1791,8 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
         return res.json(output);
     } catch (error) {
         if (error.code === 'SERVER_BUSY') {
+            setAttendanceProgress(userId, 0, error.message, 'error', totalSteps);
+            clearAttendanceProgressSoon(userId);
             return res.status(429).json({ error: error.message });
         }
         if (error.code === 'INVALID_CREDS') {
@@ -1798,15 +1800,24 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
             clearAttendanceProgressSoon(userId);
             return res.status(400).json({ error: 'Invalid OLT Credentials' });
         }
-        if (error.code === 'CLOUDFLARE_BLOCK') {
-            setAttendanceProgress(userId, 0, 'OLT blocked the relay request (Cloudflare).', 'error', totalSteps);
+        if (error.code === 'CLOUDFLARE_BLOCK' || error.code === 'RELAY_ERROR' || error.code === 'OLT_TIMEOUT') {
+            setAttendanceProgress(userId, 0, error.message, 'error', totalSteps);
             clearAttendanceProgressSoon(userId);
             return res.status(502).json({ error: error.message });
         }
-        console.error("OLT Attendance Error:", error);
+        if (error.code === 'ECONNABORTED' || error.code === 'ECONNRESET' || error.code === 'ETIMEDOUT') {
+            const msg = error.code === 'ECONNRESET'
+                ? 'OLT relay restarted mid-request (possible out-of-memory). Please try again.'
+                : 'OLT relay timed out. Please try again in a few seconds.';
+            console.error('[OLT Relay] Network/Timeout error:', error.code, error.message);
+            setAttendanceProgress(userId, 0, msg, 'error', totalSteps);
+            clearAttendanceProgressSoon(userId);
+            return res.status(504).json({ error: msg });
+        }
+        console.error("OLT Attendance Error:", error.message || error);
         setAttendanceProgress(userId, 0, 'Error connecting to OLT portal.', 'error', totalSteps);
         clearAttendanceProgressSoon(userId);
-        return res.status(500).json({ error: 'Failed to extract attendance data' });
+        return res.status(500).json({ error: error.message || 'Failed to extract attendance data' });
     }
 });
 

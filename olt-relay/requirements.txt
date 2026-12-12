@@ -1,4 +1,5 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 beautifulsoup4>=4.12.0
-camoufox[geoip]>=0.4.11
+curl_cffi>=0.7.0
+camoufox>=0.4.11
