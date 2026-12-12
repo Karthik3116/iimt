@@ -7,8 +7,6 @@ const mongoose = require('mongoose');
 const { OAuth2Client } = require('google-auth-library');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
-const cheerio = require('cheerio');
-const { google } = require('googleapis');
 const { chromium } = require('playwright');
 
 // Security middlewares
@@ -138,26 +136,26 @@ const analyticsEventSchema = new mongoose.Schema({
 });
 const AnalyticsEvent = mongoose.model('AnalyticsEvent', analyticsEventSchema);
 
-// --- MHE WATCHER SNAPSHOT SCHEMA (remembers last known assignment state across restarts) ---
+// --- MHE WATCHER SNAPSHOT SCHEMA ---
 const mheSnapshotSchema = new mongoose.Schema({
     key: { type: String, required: true, unique: true },
     hash: { type: String, default: '' },
     data: { type: mongoose.Schema.Types.Mixed, default: [] },
-    notifiedRecipients: { type: [String], default: [] },   // who already got the "added to watch list" email
-    passedNotified: { type: [String], default: [] },       // "<assignment>|<dueDate>" keys we already emailed as "due date passed"
-    passedInit: { type: Boolean, default: false },         // false on old snapshots -> silently seed passedNotified once (no spam)
+    notifiedRecipients: { type: [String], default: [] },
+    passedNotified: { type: [String], default: [] },
+    passedInit: { type: Boolean, default: false },
     updatedAt: { type: Date, default: Date.now }
 });
 const MheSnapshot = mongoose.model('MheSnapshot', mheSnapshotSchema);
 
-// --- MHE WATCHER HISTORY (every detected state change is kept for 180 days) ---
+// --- MHE WATCHER HISTORY ---
 const mheHistorySchema = new mongoose.Schema({
     key: { type: String, required: true, index: true },
     hash: String,
     data: { type: mongoose.Schema.Types.Mixed, default: [] },
     diff: { type: mongoose.Schema.Types.Mixed, default: null },
     emailSent: { type: Boolean, default: false },
-    kind: { type: String, default: 'change' },   // 'baseline' | 'welcome' | 'change'
+    kind: { type: String, default: 'change' },
     createdAt: { type: Date, default: Date.now, expires: '180d' }
 });
 const MheStateHistory = mongoose.model('MheStateHistory', mheHistorySchema);
@@ -214,7 +212,6 @@ function decryptText(text) {
     }
 }
 
-// Shared Playwright proxy parser (handles http://user:pass@host:port cleanly)
 function parseProxyConfig(proxyUrl) {
     if (!proxyUrl) return undefined;
     try {
@@ -542,22 +539,14 @@ app.post('/api/todos', authenticateUser, async (req, res) => {
 
 // ============================================================
 // MCGRAW HILL ASSIGNMENTS SCRAPER
-//  - resilient login (single-step or two-step, fill/type fallback, cookie banner)
-//  - captures the assignments API response, with a direct re-request fallback
-//  - whole scrape is retried (not for wrong passwords)
-//  - every assignment carries due-date info: dueAt (ISO), isPastDue, dueLabel, timeRemainingMs
 // ============================================================
 
 let mheScrapeBusy = false;
 const MHE_MIN_DUE_DATE = process.env.MHE_MIN_DUE_DATE || '2026-10-11';
 
 const MHE_DONE_KEYS = ['SUBMITTED', 'COMPLETE', 'COMPLETED', 'GRADED', 'DONE'];
-const MHE_URGENT_MS = 24 * 60 * 60 * 1000; // "due soon" highlight = less than 24h left
+const MHE_URGENT_MS = 24 * 60 * 60 * 1000;
 
-// ---------- due-date helpers ----------
-
-// Turn whatever MHE gave us ("2026-10-20T18:29:00Z", "2026-10-20 18:29", ...) into a timestamp (ms).
-// Values without a timezone are treated as UTC (the API returns UTC).
 function mheParseDue(item) {
     if (!item) return null;
     const raw = item.dueAt || item.dueDate;
@@ -595,7 +584,6 @@ function mheIsDone(status) {
     return MHE_DONE_KEYS.includes(String(status || '').toUpperCase().replace(/[_\s-]/g, ''));
 }
 
-// { hasDue, isPast, ts, label, urgent }
 function mheDueInfo(item, now = Date.now()) {
     const ts = mheParseDue(item);
     if (ts === null) return { hasDue: false, isPast: false, ts: null, label: 'No due date', urgent: false };
@@ -604,7 +592,6 @@ function mheDueInfo(item, now = Date.now()) {
     return { hasDue: true, isPast: false, ts, label: mheFormatRemaining(diff), urgent: diff < MHE_URGENT_MS };
 }
 
-// Adds the fields the frontend / emails need. Keeps every original field untouched.
 function mheEnrich(item, now = Date.now()) {
     const info = mheDueInfo(item, now);
     return {
@@ -612,7 +599,7 @@ function mheEnrich(item, now = Date.now()) {
         dueAt: info.ts ? new Date(info.ts).toISOString() : '',
         dueTimestamp: info.ts,
         isPastDue: info.isPast,
-        dueLabel: info.label,                       // "Due date passed" | "2d 5h left" | "No due date"
+        dueLabel: info.label,
         timeRemainingMs: info.hasDue && !info.isPast ? info.ts - now : 0
     };
 }
@@ -631,7 +618,6 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
                 '--disable-blink-features=AutomationControlled'
             ]
         };
-        // Optional proxy if Render's IP gets blocked, e.g. MHE_PROXY=http://user:pass@host:port
         const proxy = parseProxyConfig(process.env.MHE_PROXY);
         if (proxy) launchOptions.proxy = proxy;
 
@@ -644,7 +630,6 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
             timezoneId: 'Asia/Kolkata'
         });
 
-        // Save memory/bandwidth: skip heavy assets
         await context.route('**/*', (route) => {
             const type = route.request().resourceType();
             if (['image', 'font', 'media'].includes(type)) return route.abort();
@@ -658,12 +643,11 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
         const page = await context.newPage();
         page.setDefaultTimeout(60000);
 
-        // --- Context-level listeners: catch the API call from any frame/page ---
         let rawApiData = null;
         let resolveCaptured;
         const captured = new Promise(r => { resolveCaptured = r; });
         const seenApiUrls = [];
-        let savedRequest = null; // remembered so we can re-request the API ourselves if the body was unreadable
+        let savedRequest = null;
 
         const pickPayload = (json) => {
             if (!json || typeof json !== 'object') return null;
@@ -695,11 +679,10 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
                     resolveCaptured(true);
                 }
             } catch (e) {
-                // body can be unavailable if the page navigated; fallbacks below handle it
+                // fallback below handles unreadable response body
             }
         });
 
-        // --- LOGIN (fill first, keystroke typing as fallback; handles 1-step and 2-step forms) ---
         username = String(username || '').trim();
         password = String(password || '');
         console.log(`[MHE] ${userEmail} logging in... (user len=${username.length}, pass len=${password.length})`);
@@ -712,10 +695,7 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
         const tryLogin = async (mode) => {
             await page.goto("https://accounts.mheducation.com/login", { waitUntil: "domcontentloaded" });
             await page.waitForLoadState("networkidle", { timeout: 20000 }).catch(() => {});
-
-            // Cookie banner can sit on top of the form
             await page.click('#onetrust-accept-btn-handler', { timeout: 2500 }).catch(() => {});
-
             await emailLoc().waitFor({ state: 'visible', timeout: 25000 });
 
             const setValue = async (loc, val) => {
@@ -728,7 +708,6 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
 
             await setValue(emailLoc(), username);
 
-            // Two-step login: password box only appears after "Continue/Next"
             if (!(await passLoc().isVisible().catch(() => false))) {
                 if (await nextLoc().isVisible().catch(() => false)) await nextLoc().click();
                 else await emailLoc().press('Enter').catch(() => {});
@@ -744,7 +723,6 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
             if (await submitLoc().isVisible().catch(() => false)) await submitLoc().click();
             else await passLoc().press('Enter');
 
-            // Poll up to 25s: success = left /login, failure = error text shown
             for (let i = 0; i < 25; i++) {
                 await page.waitForTimeout(1000);
                 if (!page.url().includes('/login')) return { ok: true };
@@ -789,7 +767,6 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
         await page.waitForTimeout(2000);
         console.log(`[MHE] After login URL: ${page.url()}`);
 
-        // --- FETCH CLASS PAGE ---
         const classUrl = `https://newconnect.mheducation.com/student/class/section/${sectionId}`;
         console.log(`[MHE] Opening ${classUrl}`);
 
@@ -810,7 +787,6 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
             ok = await waitForCapture(30000);
         }
 
-        // Fallback: we saw the request but could not read the body -> call the same API ourselves (cookies are shared)
         if ((!ok || !rawApiData) && savedRequest) {
             try {
                 console.log("[MHE] Re-requesting assignments API directly...");
@@ -839,7 +815,6 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
             throw err;
         }
 
-        // --- PARSE ---
         const courseDetails = {};
         for (const a of rawApiData.sectionAssignments || []) {
             courseDetails[a.id] = {
@@ -857,8 +832,8 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
             if (dueClean === 'No due date' || dueClean >= MHE_MIN_DUE_DATE) {
                 list.push({
                     status: s.status || 'UNKNOWN',
-                    dueDate: dueClean,                              // same format as before (hash/diff stay compatible)
-                    dueAt: mheNormalizeDueIso(details.due),         // full ISO timestamp for countdowns
+                    dueDate: dueClean,
+                    dueAt: mheNormalizeDueIso(details.due),
                     name: details.name
                 });
             }
@@ -871,7 +846,6 @@ async function scrapeMheOnce({ username, password, sectionId, userEmail }) {
     }
 }
 
-// Retries the whole scrape (fresh browser each time). Wrong passwords are never retried.
 async function scrapeMheAssignments(opts, attempts = 2) {
     let lastErr;
     for (let i = 1; i <= attempts; i++) {
@@ -886,7 +860,6 @@ async function scrapeMheAssignments(opts, attempts = 2) {
     }
     throw lastErr;
 }
-
 
 app.post('/api/assignments/fetch', authenticateUser, async (req, res) => {
     const { mheUsername, mhePassword, sectionId } = req.body;
@@ -1534,7 +1507,6 @@ function startMheWatcher() {
     mheWatchStatus.nextRunAt = new Date(Date.now() + MHE_WATCH_INITIAL_DELAY_MS).toISOString();
 
     verifyMailProvider();
-
     setTimeout(runMheWatcherDaemon, MHE_WATCH_INITIAL_DELAY_MS);
 }
 
@@ -1667,14 +1639,8 @@ app.post('/api/admin/mhe-watch/run', mheAdminLimiter, async (req, res) => {
 });
 
 // ============================================================
-// OLT SCRAPING ENGINE (Playwright-backed to bypass Cloudflare TLS/JS checks)
+// OLT ATTENDANCE ENGINE (Via Vercel Mumbai bom1 Relay)
 // ============================================================
-
-const BASE_URL = "https://olt.iimtrichy.ac.in";
-const LOGIN_URL = `${BASE_URL}/default.aspx?ReturnUrl=%2fSubjectAttendance`;
-const ATTENDANCE_URL = `${BASE_URL}/SubjectAttendance`;
-
-const OLT_PROGRAM = "PGPM 2026-28";
 
 const TERMS = {
     "Term-I": [
@@ -1697,15 +1663,6 @@ const TERMS = {
     ]
 };
 
-const SUBJECT_DROPDOWN = 'ctl00$Main$AttendanceReport$ProgTermSubSec1$DropDownListSubjectName';
-const SECTION_DROPDOWN = 'ctl00$Main$AttendanceReport$ProgTermSubSec1$DropDownListSection';
-const PROGRAM_DROPDOWN = 'ctl00$Main$AttendanceReport$ProgTermSubSec1$DropDownListProgramName';
-const TERM_DROPDOWN = 'ctl00$Main$AttendanceReport$ProgTermSubSec1$DropDownListTermNo';
-const OLT_TABLE_ID = 'ctl00_Main_AttendanceReport_GridViewAttendanceMerged';
-
-// ============================================================
-// ATTENDANCE FETCH PROGRESS TRACKING
-// ============================================================
 const attendanceProgress = new Map();
 
 function setAttendanceProgress(userId, step, message, status = 'in_progress', total = 8) {
@@ -1743,537 +1700,49 @@ app.get('/api/attendance/progress', authenticateUser, (req, res) => {
     res.json(progress);
 });
 
-class OLTClient {
-    constructor() {
-        this.browser = null;
-        this.context = null;
-        this.page = null;
-    }
-
-    async init() {
-        const launchOptions = {
-            headless: true,
-            args: [
-                '--no-sandbox',
-                '--disable-setuid-sandbox',
-                '--disable-dev-shm-usage',
-                '--disable-gpu',
-                '--no-zygote',
-                '--disable-blink-features=AutomationControlled'
-            ]
-        };
-
-        const proxy = parseProxyConfig(process.env.OLT_PROXY || process.env.MHE_PROXY);
-        if (proxy) launchOptions.proxy = proxy;
-
-        this.browser = await chromium.launch(launchOptions);
-
-        // Keep OS and Chrome version identical to Sec-CH-UA headers (only strip "HeadlessChrome")
-        const tempCtx = await this.browser.newContext();
-        const tempPage = await tempCtx.newPage();
-        const rawUa = await tempPage.evaluate(() => navigator.userAgent);
-        await tempCtx.close();
-
-        this.context = await this.browser.newContext({
-            userAgent: rawUa.replace(/HeadlessChrome/g, 'Chrome'),
-            viewport: { width: 1366, height: 768 },
-            locale: 'en-IN',
-            timezoneId: 'Asia/Kolkata'
-        });
-
-        await this.context.addInitScript(() => {
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-        });
-
-        this.page = await this.context.newPage();
-        this.page.setDefaultTimeout(35000);
-    }
-
-    async close() {
-        if (this.browser) {
-            await this.browser.close().catch(() => {});
-            this.browser = null;
-            this.context = null;
-            this.page = null;
-        }
-    }
-
-    async waitIfCloudflareChallenge(maxWaitMs = 15000) {
-        const deadline = Date.now() + maxWaitMs;
-        while (Date.now() < deadline) {
-            const title = await this.page.title().catch(() => '');
-            if (!/just a moment|checking your browser/i.test(title)) return;
-            await this.page.waitForTimeout(1000);
-        }
-    }
-
-    async get(url) {
-        const res = await this.page.goto(url, { waitUntil: 'domcontentloaded' });
-        await this.waitIfCloudflareChallenge(15000);
-        await this.page.waitForLoadState('networkidle', { timeout: 10000 }).catch(() => {});
-        const data = await this.page.content();
-        const status = res ? res.status() : 200;
-        const headers = res ? res.headers() : {};
-        return { status, headers, data };
-    }
-
-    async post(url, data, headers = {}) {
-        const params = new URLSearchParams();
-        for (const [k, v] of Object.entries(data || {})) {
-            params.append(k, v === undefined || v === null ? '' : String(v));
-        }
-
-        const safeHeaders = {
-            'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8'
-        };
-        if (headers['X-MicrosoftAjax']) safeHeaders['X-MicrosoftAjax'] = headers['X-MicrosoftAjax'];
-        if (headers['X-Requested-With']) safeHeaders['X-Requested-With'] = headers['X-Requested-With'];
-        if (headers['Cache-Control']) safeHeaders['Cache-Control'] = headers['Cache-Control'];
-
-        return await this.page.evaluate(({ targetUrl, bodyStr, reqHeaders }) => {
-            return new Promise((resolve, reject) => {
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', targetUrl, true);
-                xhr.withCredentials = true;
-                for (const [k, v] of Object.entries(reqHeaders)) {
-                    xhr.setRequestHeader(k, v);
-                }
-                xhr.onload = () => {
-                    resolve({
-                        status: xhr.status,
-                        headers: {
-                            server: xhr.getResponseHeader('server') || '',
-                            'cf-ray': xhr.getResponseHeader('cf-ray') || '',
-                            'cf-mitigated': xhr.getResponseHeader('cf-mitigated') || ''
-                        },
-                        data: xhr.responseText || ''
-                    });
-                };
-                xhr.onerror = () => reject(new Error('XHR network error during OLT postback'));
-                xhr.send(bodyStr);
-            });
-        }, { targetUrl: url, bodyStr: params.toString(), reqHeaders: safeHeaders });
-    }
-}
-
-function isCloudflareBlock(res, bodyText) {
-    if (!res) return false;
-    if (res.headers && res.headers['cf-mitigated']) return true;
-    if (res.status === 403 || res.status === 503) {
-        if (/just a moment|attention required.*cloudflare|cf-browser-verification|checking your browser|sorry, you have been blocked/i.test(bodyText || '')) {
-            return true;
-        }
-        if (res.headers && String(res.headers['server'] || '').toLowerCase().includes('cloudflare')) {
-            return true;
-        }
-    }
-    return false;
-}
-
-function parseFullForm(html) {
-    const $ = cheerio.load(html || '');
-    const data = {};
-
-    $('input').each((i, el) => {
-        const name = $(el).attr('name');
-        if (!name) return;
-
-        const type = ($(el).attr('type') || 'text').toLowerCase();
-
-        if (['submit', 'button', 'reset', 'image'].includes(type)) return;
-        if (['checkbox', 'radio'].includes(type) && $(el).attr('checked') === undefined) return;
-
-        data[name] = $(el).attr('value') || '';
-    });
-
-    $('select').each((i, el) => {
-        const name = $(el).attr('name');
-        if (!name) return;
-
-        const selectedOption = $(el).find('option[selected]').first();
-        const option = selectedOption.length ? selectedOption : $(el).find('option').first();
-        data[name] = (option.length && option.attr('value') !== undefined) ? option.attr('value') : '';
-    });
-
-    return data;
-}
-
-function updateState(state, responseText) {
-    if (!responseText || typeof responseText !== 'string') return;
-    const pattern = /(?:^|\|)hiddenField\|([^|]*)\|([^|]*)/g;
-    let match;
-    while ((match = pattern.exec(responseText)) !== null) {
-        state[match[1]] = match[2];
-    }
-}
-
-async function dropdownPostback(client, state, field, value) {
-    const data = { ...state };
-    data[field] = value;
-    data['ctl00$ToolkitScriptManager1'] = `ctl00$UpdatePanel1|${field}`;
-    data['__EVENTTARGET'] = field;
-    data['__EVENTARGUMENT'] = '';
-    data['__LASTFOCUS'] = '';
-    data['__ASYNCPOST'] = 'true';
-
-    const headers = {
-        'Cache-Control': 'no-cache',
-        'X-MicrosoftAjax': 'Delta=true',
-        'X-Requested-With': 'XMLHttpRequest'
-    };
-
-    const res = await client.post(ATTENDANCE_URL, data, headers);
-    const responseText = typeof res.data === 'string' ? res.data : String(res.data || '');
-    updateState(state, responseText);
-
-    // Preserve the selected field value for the next postback.
-    state[field] = value;
-    return responseText;
-}
-
-function getSubjectOptions(html) {
-    if (!html || typeof html !== 'string') return [];
-    try {
-        const $ = cheerio.load(html);
-        const options = [];
-        $('select').each((i, el) => {
-            const ident = $(el).attr('name') || $(el).attr('id') || '';
-            if (!ident.endsWith('DropDownListSubjectName')) return;
-            $(el).find('option').each((j, opt) => {
-                const value = $(opt).attr('value');
-                if (value === undefined || value === '') return;
-                const text = $(opt).text().replace(/\s+/g, ' ').trim();
-                options.push({ value, text });
-            });
-        });
-        return options;
-    } catch (e) {
-        return [];
-    }
-}
-
-const normalizeName = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-const looseName = (s) => normalizeName(s).replace(/s/g, '');
-
-function resolveSubjectValue(subject, options) {
-    if (!options || options.length === 0) return subject;
-
-    const normalSubject = normalizeName(subject);
-    const looseSubject = looseName(subject);
-
-    for (const option of options) {
-        if (normalizeName(option.text) === normalSubject || normalizeName(option.value) === normalSubject) {
-            return option.value;
-        }
-    }
-
-    for (const option of options) {
-        if (looseName(option.text) === looseSubject || looseName(option.value) === looseSubject) {
-            return option.value;
-        }
-    }
-
-    for (const option of options) {
-        const optionName = looseName(option.text);
-        if (optionName && (optionName.includes(looseSubject) || looseSubject.includes(optionName))) {
-            return option.value;
-        }
-    }
-
-    return subject;
-}
-
-function subjectValueCandidates(resolved) {
-    const base = String(resolved);
-    const candidates = [base, base.trim(), `${base.trim()} `];
-    return [...new Set(candidates)];
-}
-
-function extractTableHtml(responseText) {
-    if (!responseText || typeof responseText !== 'string') return null;
-
-    const $ = cheerio.load(responseText);
-    const table = $(`table#${OLT_TABLE_ID}`).first();
-    if (table.length) {
-        return $.html(table);
-    }
-
-    const marker = `id="${OLT_TABLE_ID}"`;
-    const position = responseText.indexOf(marker);
-    if (position < 0) return null;
-
-    const start = responseText.lastIndexOf("<table", position);
-    let end = responseText.indexOf("</table>", position);
-    if (start < 0 || end < 0) return null;
-    end += "</table>".length;
-
-    return responseText.substring(start, end);
-}
-
-const NOT_STARTED_RESULT = () => ({
-    classes: [],
-    attended: 0,
-    total: 0,
-    percentage: null,
-    notStarted: true
-});
-
-function parseInteger(value) {
-    const match = String(value || '').match(/^\s*[+-]?\d+/);
-    return match ? parseInt(match[0], 10) : 0;
-}
-
-function extractAttendance(html, rollNo) {
-    const tableHtml = extractTableHtml(html);
-    let $;
-    let table;
-
-    if (tableHtml) {
-        $ = cheerio.load(tableHtml);
-        table = $('table').first();
-    } else {
-        $ = cheerio.load(html || '');
-        table = $(`table#${OLT_TABLE_ID}`).first();
-    }
-
-    if (!table || !table.length) return null;
-
-    const rows = table.find('tr');
-    if (rows.length < 2) return null;
-
-    const headerCells = $(rows[0]).find('th');
-    const classes = [];
-
-    for (let i = 2; i < headerCells.length - 2; i++) {
-        const htmlContent = $(headerCells[i]).html() || '';
-        const $cell = cheerio.load(htmlContent);
-        $cell('br').replaceWith('\n');
-
-        const parts = $cell.text().split('\n').map(s => s.trim()).filter(Boolean);
-
-        if (parts.length >= 3) {
-            classes.push({ class: parts[0], date: parts[1], time: parts[2] });
-        } else {
-            const fullText = $(headerCells[i]).text().replace(/\s+/g, ' ').trim();
-            const match = fullText.match(/(\d+)\s+(\d{2}-\d{2}-\d{2})\s+(\d{2}:\d{2})/);
-            if (match) {
-                classes.push({ class: match[1], date: match[2], time: match[3] });
-            } else {
-                classes.push({ class: fullText, date: '', time: '' });
-            }
-        }
-    }
-
-    if (classes.length === 0) return NOT_STARTED_RESULT();
-
-    let userRow = null;
-    const expectedRoll = String(rollNo || '').trim();
-
-    for (let i = 1; i < rows.length; i++) {
-        const cells = $(rows[i]).find('td');
-        if (!cells.length) continue;
-
-        const currentRoll = $(cells[0]).text().replace(/\s+/g, ' ').trim();
-        if (currentRoll === expectedRoll) {
-            userRow = cells;
-            break;
-        }
-    }
-
-    if (!userRow) return null;
-
-    if (userRow.length < classes.length + 4) return NOT_STARTED_RESULT();
-
-    const attendanceValues = [];
-    for (let i = 2; i < userRow.length - 2; i++) {
-        const classInfo = classes[i - 2];
-        if (!classInfo) break;
-        const status = $(userRow[i]).text().replace(/\s+/g, ' ').trim();
-        attendanceValues.push({ ...classInfo, status });
-    }
-
-    const attended = parseInteger($(userRow[userRow.length - 2]).text());
-    const total = parseInteger($(userRow[userRow.length - 1]).text());
-    const percentage = total ? ((attended / total) * 100).toFixed(2) : null;
-
-    return { classes: attendanceValues, attended, total, percentage };
-}
-
 async function fetchOltAttendance({ username, password, section, term = "Term-II", onProgress }) {
-    if (mheScrapeBusy) {
-        const err = new Error('Server is busy fetching data for another request. Please try again in 30 seconds.');
-        err.code = 'SERVER_BUSY';
-        throw err;
-    }
-
     const resolvedTerm = Object.prototype.hasOwnProperty.call(TERMS, term) ? term : "Term-II";
-    const subjects = TERMS[resolvedTerm];
-    const cleanSection = String(section || 'A').trim().toUpperCase();
-    const totalSteps = subjects.length + 2;
+    const totalSteps = TERMS[resolvedTerm].length + 2;
     const report = (step, message, status = 'in_progress') => {
         if (typeof onProgress === 'function') onProgress(step, message, status, totalSteps);
     };
 
-    mheScrapeBusy = true;
-    const client = new OLTClient();
+    const relayUrl = process.env.OLT_RELAY_URL || 'https://iimtrichy.vercel.app/api/olt-fetch';
+    report(1, 'Connecting to OLT portal via Mumbai relay…');
 
-    try {
-        await client.init();
-
-        // Step 1: Open the real login page and wait for inputs to appear.
-        report(0, 'Connecting to OLT portal…');
-        const initial = await client.get(LOGIN_URL);
-        const initialText = typeof initial.data === 'string' ? initial.data : String(initial.data || '');
-
-        const userInput = client.page.locator('input[name="ctl00$Login1$LoginView1$UserName"], #ctl00_Login1_LoginView1_UserName').first();
-        const passInput = client.page.locator('input[name="ctl00$Login1$LoginView1$Password"], #ctl00_Login1_LoginView1_Password').first();
-        const loginBtn = client.page.locator('#ctl00_Login1_LoginView1_ButtonLogin, [name="ctl00$Login1$LoginView1$ButtonLogin"], input[type="submit"], button[type="submit"]').first();
-
-        const formReady = await userInput.waitFor({ state: 'visible', timeout: 15000 }).then(() => true).catch(() => false);
-        if (!formReady) {
-            const title = await client.page.title().catch(() => '');
-            const blocked = isCloudflareBlock(initial, initialText) ||
-                /attention required|just a moment|access denied|sorry, you have been blocked/i.test(title + ' ' + initialText);
-            console.error('[OLT] Login page failed to render:', {
-                status: initial.status,
-                title,
-                cfRay: initial.headers['cf-ray'] || null,
-                blocked
-            });
-            if (blocked) {
-                const err = new Error(`Cloudflare blocked Render's IP on login page (HTTP ${initial.status}, title: "${title || 'Blocked'}").`);
-                err.code = 'CLOUDFLARE_BLOCK';
-                throw err;
+    const res = await axios.post(
+        relayUrl,
+        { username, password, section, term: resolvedTerm },
+        {
+            timeout: 55000,
+            validateStatus: () => true,
+            headers: {
+                'Content-Type': 'application/json',
+                'x-relay-secret': process.env.OLT_RELAY_SECRET || ''
             }
-            throw new Error('Could not load OLT login form.');
         }
+    );
 
-        // Step 2: Fill credentials and click the actual ASP.NET Login button.
-        report(1, 'Verifying your credentials…');
-        await userInput.click();
-        await userInput.fill(String(username));
-        await passInput.click();
-        await passInput.fill(String(password));
-        await client.page.waitForTimeout(400);
-
-        const [loginRes] = await Promise.all([
-            client.page.waitForResponse(
-                (r) => /default\.aspx/i.test(r.url()) && r.request().method() === 'POST',
-                { timeout: 30000 }
-            ),
-            loginBtn.click()
-        ]);
-
-        const loginStatus = loginRes.status();
-        const loginHeaders = loginRes.headers();
-        const loginText = await loginRes.text().catch(() => '');
-
-        // Let ASP.NET PageRequestManager process any pageRedirect||
-        await client.page.waitForTimeout(1500);
-        const afterLoginUrl = client.page.url();
-
-        if (isCloudflareBlock({ status: loginStatus, headers: loginHeaders }, loginText)) {
-            console.error('[OLT] Cloudflare blocked real browser login POST:', {
-                status: loginStatus,
-                cfRay: loginHeaders['cf-ray'] || null,
-                cfMitigated: loginHeaders['cf-mitigated'] || null,
-                snippet: loginText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().substring(0, 300)
-            });
-            const err = new Error(
-                `Cloudflare blocked the login POST (HTTP ${loginStatus}, cf-mitigated: ${loginHeaders['cf-mitigated'] || 'none'}, ray: ${loginHeaders['cf-ray'] || 'n/a'}).`
-            );
-            err.code = 'CLOUDFLARE_BLOCK';
-            throw err;
-        }
-
-        const loggedIn = loginText.includes('pageRedirect||') || !/default\.aspx/i.test(afterLoginUrl);
-        if (!loggedIn) {
-            console.warn('[OLT] Login rejected:', {
-                status: loginStatus,
-                afterLoginUrl,
-                cfRay: loginHeaders['cf-ray'] || null,
-                snippet: loginText.replace(/\s+/g, ' ').substring(0, 400)
-            });
-            const err = new Error('Invalid OLT Credentials');
-            err.code = 'INVALID_CREDS';
-            throw err;
-        }
-
-        // Step 3: Open the attendance page.
-        report(2, 'Loading your attendance report…');
-        const attendanceRes = await client.get(ATTENDANCE_URL);
-        const attendanceText = typeof attendanceRes.data === 'string' ? attendanceRes.data : String(attendanceRes.data || '');
-
-        if (isCloudflareBlock(attendanceRes, attendanceText)) {
-            console.error('[OLT] Cloudflare blocked GET /SubjectAttendance:', {
-                status: attendanceRes.status,
-                cfRay: attendanceRes.headers['cf-ray'] || null
-            });
-            const err = new Error('OLT portal blocked the attendance request via Cloudflare.');
-            err.code = 'CLOUDFLARE_BLOCK';
-            throw err;
-        }
-
-        let state = parseFullForm(attendanceText);
-        let subjectOptions = getSubjectOptions(attendanceText);
-
-        // Step 4: Select program and academic term.
-        if (state[PROGRAM_DROPDOWN] !== OLT_PROGRAM) {
-            const html = await dropdownPostback(client, state, PROGRAM_DROPDOWN, OLT_PROGRAM);
-            const options = getSubjectOptions(html);
-            if (options.length) subjectOptions = options;
-        }
-
-        if (state[TERM_DROPDOWN] !== resolvedTerm) {
-            const html = await dropdownPostback(client, state, TERM_DROPDOWN, resolvedTerm);
-            const options = getSubjectOptions(html);
-            if (options.length) subjectOptions = options;
-        }
-
-        console.log(`[Attendance] ${resolvedTerm} subject options:`, subjectOptions.map(o => `${o.text} => ${o.value}`));
-
-        // Step 5: Fetch each subject attendance report.
-        const results = {};
-        for (let i = 0; i < subjects.length; i++) {
-            const subject = subjects[i];
-            report(2 + i, `Fetching ${subject} (${i + 1}/${subjects.length})…`);
-
-            const subjectValue = resolveSubjectValue(subject, subjectOptions);
-            const candidates = subjectValueCandidates(subjectValue);
-            let attendanceData = null;
-
-            for (let attempt = 0; attempt < candidates.length; attempt++) {
-                const candidate = candidates[attempt];
-                try {
-                    await dropdownPostback(client, state, SUBJECT_DROPDOWN, candidate);
-                    const sectionHtml = await dropdownPostback(client, state, SECTION_DROPDOWN, cleanSection);
-                    attendanceData = extractAttendance(sectionHtml, username);
-                    if (attendanceData !== null) break;
-                } catch (subjectErr) {
-                    console.error(`Request failed for ${subject} (attempt ${attempt + 1}):`, subjectErr.message);
-                }
-            }
-
-            results[subject] = attendanceData !== null ? attendanceData : NOT_STARTED_RESULT();
-        }
-
-        const hasAnyRecord = Object.values(results).some(sub => sub.total > 0);
-        report(
-            totalSteps,
-            hasAnyRecord ? 'Done!' : 'Finished, but no matching records were found.',
-            'done'
-        );
-
-        return {
-            success: true,
-            results,
-            section: cleanSection,
-            term: resolvedTerm
-        };
-    } finally {
-        await client.close();
-        mheScrapeBusy = false;
+    const payload = (res.data && typeof res.data === 'object') ? res.data : {};
+    if (res.status !== 200 || !payload.success) {
+        console.error('[OLT Relay] Failed:', {
+            status: res.status,
+            code: payload.code || null,
+            error: payload.error || String(res.data || '').substring(0, 300)
+        });
+        const err = new Error(payload.error || `OLT relay failed (HTTP ${res.status})`);
+        err.code = payload.code || (res.status === 400 ? 'INVALID_CREDS' : 'CLOUDFLARE_BLOCK');
+        throw err;
     }
+
+    const hasAnyRecord = Object.values(payload.results || {}).some(sub => sub.total > 0);
+    report(
+        totalSteps,
+        hasAnyRecord ? 'Done!' : 'Finished, but no matching records were found.',
+        'done'
+    );
+
+    return payload;
 }
 
 app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
@@ -2330,7 +1799,7 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
             return res.status(400).json({ error: 'Invalid OLT Credentials' });
         }
         if (error.code === 'CLOUDFLARE_BLOCK') {
-            setAttendanceProgress(userId, 0, 'OLT blocked the cloud server (Cloudflare).', 'error', totalSteps);
+            setAttendanceProgress(userId, 0, 'OLT blocked the relay request (Cloudflare).', 'error', totalSteps);
             clearAttendanceProgressSoon(userId);
             return res.status(502).json({ error: error.message });
         }
@@ -2638,14 +2107,14 @@ const extractSectionData = (workbook, section) => {
 };
 
 // ============================================================
-// 6. SAFE RECURSIVE BACKGROUND POLLING (Fixes OOM & Latency)
+// 6. SAFE RECURSIVE BACKGROUND POLLING
 // ============================================================
 
 let globalCache = {};
 let lastFetchTime = 0;
 let isFetching = false;
 let activeFetchPromise = null;
-const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const CACHE_TTL_MS = 10 * 60 * 1000;
 
 const updateCache = async () => {
     if (isFetching) return activeFetchPromise;
