@@ -2242,14 +2242,20 @@ app.get('/api/timetable/:section', authenticateUser, async (req, res) => {
 // ============================================================
 
 const PORT = process.env.PORT || 5000;
-const PING_URL = process.env.PING_URL || `https://iimt-7iy6.onrender.com`;
+const PING_URL_1 = process.env.PING_URL || `https://iimt-7iy6.onrender.com`;
+const PING_URL_2 = `https://iimt-docker.onrender.com`;
 let pingCount = 0;
 
 const pingServer = async () => {
     try {
-        let resp = await axios.get(PING_URL);
+        let resp1 = await axios.get(PING_URL_1);
+        let resp2 = await axios.get(PING_URL_2);
+        
         pingCount++;
-        console.log(`[Self-Ping] Count: ${pingCount} | Status: ${resp.data}`);
+        console.log(`[Self-Ping_URL BACKEND] Count: ${pingCount} | Status: ${resp1.data}`);
+        console.log("////////////////////////////////////////")
+        console.log(`[Self-Ping_URL DOCKER] Count: ${pingCount} | Status: ${resp2.data}`);
+        
     } catch (error) {
         console.error(`[Self-Ping Error]:`, error.message);
     }
