@@ -1,19 +1,21 @@
 import os
 import re
+import sys
 import threading
 import time
-from urllib.parse import urlencode, urlsplit
-from contextlib import contextmanager
-from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
+from urllib.parse import urlsplit
 
-from bs4 import BeautifulSoup
-from curl_cffi import requests as cf_requests
+from DrissionPage import ChromiumOptions, ChromiumPage
+from DrissionPage.errors import ContextLostError
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+# ============================================================
+# CONFIGURATION
+# ============================================================
 BASE_URL = "https://olt.iimtrichy.ac.in"
-LOGIN_URL = f"{BASE_URL}/default.aspx?ReturnUrl=%2fSubjectAttendance"
+LOGIN_URL = f"{BASE_URL}/default"
 ATTENDANCE_URL = f"{BASE_URL}/SubjectAttendance"
 OLT_PROGRAM = "PGPM 2026-28"
 
@@ -38,11 +40,17 @@ TERMS = {
     ],
 }
 
-SUBJECT_DROPDOWN = "ctl00$Main$AttendanceReport$ProgTermSubSec1$DropDownListSubjectName"
-SECTION_DROPDOWN = "ctl00$Main$AttendanceReport$ProgTermSubSec1$DropDownListSection"
-PROGRAM_DROPDOWN = "ctl00$Main$AttendanceReport$ProgTermSubSec1$DropDownListProgramName"
-TERM_DROPDOWN = "ctl00$Main$AttendanceReport$ProgTermSubSec1$DropDownListTermNo"
-TABLE_ID = "ctl00_Main_AttendanceReport_GridViewAttendanceMerged"
+SIGNED_IN = "css:#signOffForm, #studdetForm, #attendanceForm"
+CHALLENGES = (
+    "just a moment",
+    "attention required",
+    "security verification",
+    "access denied",
+)
+
+CLOUDFLARE_WAIT = 15
+PREP_TIMEOUT = 25
+SUBJECT_TIMEOUT = 15
 
 app = FastAPI()
 browser_lock = threading.Lock()
@@ -55,86 +63,449 @@ class FetchRequest(BaseModel):
     term: str = "Term-II"
 
 
+class CloudflareBlockError(RuntimeError):
+    """Raised when Cloudflare verification blocks headless retrieval."""
+
+
+class PortalTimeoutError(TimeoutError):
+    """Raised when OLT takes too long to respond."""
+
+
 def log(msg: str):
     print(f"[OLT-Relay] {msg}", flush=True)
 
 
-def parse_full_form(html: str) -> dict:
-    soup = BeautifulSoup(html or "", "html.parser")
-    data = {}
-    for el in soup.find_all("input"):
-        name = el.get("name")
-        if not name:
-            continue
-        input_type = el.get("type", "text").lower()
-        if input_type in ["submit", "button", "reset", "image"]:
-            continue
-        if input_type in ["checkbox", "radio"] and not el.has_attr("checked"):
-            continue
-        data[name] = el.get("value", "") or ""
+# ============================================================
+# BROWSER & PORTAL HELPERS
+# ============================================================
+def launch_browser():
+    opts = ChromiumOptions()
+    opts.auto_port()
+    opts.headless(True)
+    opts.no_imgs(True)
+    opts.mute(True)
+    opts.set_argument("--window-size", "1366,900")
 
-    for el in soup.find_all("select"):
-        name = el.get("name")
-        if not name:
-            continue
-        opt = el.find("option", selected=True) or el.find("option")
-        data[name] = opt.get("value", "") if opt else ""
-    return data
+    chrome_path = os.getenv("CHROME_PATH") or os.getenv("CHROMIUM_PATH")
+    if chrome_path:
+        opts.set_browser_path(chrome_path)
+
+    if sys.platform.startswith("linux"):
+        opts.set_argument("--no-sandbox")
+        opts.set_argument("--disable-dev-shm-usage")
+        opts.set_argument("--disable-gpu")
+
+    page = ChromiumPage(opts)
+
+    try:
+        ua = page.run_js("return navigator.userAgent;") or ""
+        if "HeadlessChrome" in ua:
+            page.run_cdp(
+                "Network.setUserAgentOverride",
+                userAgent=ua.replace("HeadlessChrome", "Chrome"),
+            )
+    except Exception:
+        pass
+
+    return page
 
 
-def update_state(state: dict, response_text: str):
-    if not response_text:
+def wait_portal(page, wait: float = CLOUDFLARE_WAIT):
+    deadline = time.monotonic() + wait
+    expected_host = urlsplit(BASE_URL).netloc
+
+    while True:
+        address = urlsplit(page.url)
+        if address.scheme != "https" or address.netloc != expected_host:
+            raise RuntimeError("Unexpected OLT destination")
+
+        title = (page.title or "").lower()
+        if not any(x in title for x in CHALLENGES):
+            return
+
+        if time.monotonic() >= deadline:
+            raise CloudflareBlockError("CLOUDFLARE_BLOCK:Interactive verification required")
+
+        time.sleep(0.2)
+
+
+def is_invalid_creds_page(page) -> bool:
+    try:
+        return bool(page.run_js("""
+            if (document.readyState !== 'complete') return false;
+            const busy = window.Sys?.WebForms?.PageRequestManager?.getInstance()?.get_isInAsyncPostBack();
+            if (busy || window.jQuery?.active) return false;
+            const errEls = document.querySelectorAll(
+                '.validation-summary-errors, .text-danger, .alert-danger, ' +
+                '[role="alert"], .field-validation-error, #lblMsg, #lblError'
+            );
+            const errText = [...errEls].map(e => e.innerText || '').join(' ');
+            if (/invalid|incorrect|wrong|failed|mismatch/i.test(errText)) return true;
+            const body = document.body?.innerText || '';
+            return /invalid\\s+(user\\s*name|password|credentials|login)|incorrect\\s+(user\\s*name|password)|login\\s+failed/i.test(body);
+        """))
+    except Exception:
+        return False
+
+
+def login(page, username: str, password: str):
+    page.get(LOGIN_URL)
+    wait_portal(page)
+
+    if page.ele(SIGNED_IN, timeout=0.5):
         return
-    for match in re.finditer(r"(?:^|\|)hiddenField\|([^|]*)\|([^|]*)", response_text):
-        state[match.group(1)] = match.group(2)
+
+    user = page.ele("#UserName", timeout=15)
+    pwd = page.ele("#Password", timeout=10)
+    btn = (
+        page.ele(
+            'css:button[formaction*="handler=Login"], '
+            'input[type="submit"][formaction*="handler=Login"]',
+            timeout=2,
+        )
+        or page.ele("xpath://button[normalize-space(.)='Login']", timeout=2)
+        or page.ele('css:input[type="submit"][value="Login"]', timeout=2)
+    )
+
+    if not (user and pwd and btn):
+        wait_portal(page, wait=3)
+        raise RuntimeError("OLT login form elements not found")
+
+    valid_form = btn.run_js("""
+        const form = this.form;
+        if (!form) return false;
+        const target = new URL(
+            this.getAttribute('formaction') || form.action,
+            document.baseURI
+        );
+        const method = (
+            this.getAttribute('formmethod') || form.method
+        ).toLowerCase();
+        return (
+            target.origin === location.origin &&
+            target.pathname.toLowerCase() === '/default' &&
+            method === 'post'
+        );
+    """)
+    if not valid_form:
+        raise RuntimeError("Unexpected OLT login form destination")
+
+    user.input(username, clear=True)
+    pwd.input(password, clear=True)
+    btn.click()
+
+    time.sleep(0.25)
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        try:
+            if page.ele(SIGNED_IN, timeout=0.3):
+                return
+            wait_portal(page, wait=1)
+            if is_invalid_creds_page(page):
+                raise ValueError("INVALID_CREDS")
+        except ContextLostError:
+            pass
+        time.sleep(0.15)
+
+    if is_invalid_creds_page(page):
+        raise ValueError("INVALID_CREDS")
+    raise PortalTimeoutError("OLT login timed out")
 
 
-def get_subject_options(html: str) -> list:
-    if not html:
-        return []
-    soup = BeautifulSoup(html, "html.parser")
-    options = []
-    for select_el in soup.find_all("select"):
-        ident = select_el.get("name") or select_el.get("id") or ""
-        if not ident.endswith("DropDownListSubjectName"):
+# ============================================================
+# JS: DROPDOWN STEPPER & PARALLEL IN-BROWSER FETCH
+# ============================================================
+STEP_JS = r"""
+const [program, term, subject, section, roll, prepOnly] = arguments;
+
+if (location.protocol !== 'https:' || location.hostname !== 'olt.iimtrichy.ac.in') {
+  return { error: 'UNEXPECTED_URL' };
+}
+
+const title = (document.title || '').toLowerCase();
+if (['just a moment', 'attention required', 'security verification', 'access denied']
+    .some(x => title.includes(x))) {
+  return { challenge: true };
+}
+
+const norm = v => String(v || '').replace(/\s+/g, ' ').trim();
+const clean = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const loose = v => clean(v).replace(/s/g, '');
+const namesMatch = (a, b) => {
+  const ca = clean(a), cb = clean(b);
+  if (!ca || !cb) return false;
+  if (ca === cb) return true;
+  const la = loose(a), lb = loose(b);
+  return la === lb || (la && lb && (la.includes(lb) || lb.includes(la)));
+};
+
+const findOpt = (sel, wanted) => {
+  const opts = [...(sel?.options || [])].filter(o => o.value !== '' && !o.disabled);
+  const wLower = norm(wanted).toLowerCase();
+  return (
+    opts.find(o => norm(o.text).toLowerCase() === wLower) ||
+    opts.find(o => clean(o.text) === clean(wanted) || clean(o.value) === clean(wanted)) ||
+    opts.find(o => loose(o.text) === loose(wanted) || loose(o.value) === loose(wanted)) ||
+    opts.find(o => namesMatch(o.text, wanted))
+  );
+};
+
+const cellParts = cell => {
+  const clone = cell.cloneNode(true);
+  clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+  return (clone.textContent || '')
+    .split(/\r?\n/)
+    .map(s => norm(s))
+    .filter(Boolean);
+};
+
+const form = document.querySelector('#attendanceForm');
+if (!form) return { wait: true };
+
+const busy = window.Sys?.WebForms?.PageRequestManager?.getInstance()?.get_isInAsyncPostBack();
+if (document.readyState !== 'complete' || busy || window.jQuery?.active) return { wait: true };
+
+const field = n => form.querySelector(`select[name="Selector.${n}"]`);
+const selected = f => norm(f?.selectedOptions?.[0]?.text);
+const grid = form.querySelector('table[id$="GridViewAttendanceMerged"]');
+
+const steps = prepOnly
+  ? [['Program', field('Program'), program], ['Term', field('Term'), term]]
+  : [
+      ['Program', field('Program'), program],
+      ['Term', field('Term'), term],
+      ['Subject', field('Subject'), subject],
+      ['Section', field('Section'), section],
+    ];
+
+for (const [label, f, wanted] of steps) {
+  if (!f || f.disabled) return { wait: true };
+  const opt = findOpt(f, wanted);
+  if (!opt) {
+    const validOpts = [...f.options].filter(o => o.value !== '');
+    if (!prepOnly && (label === 'Subject' || label === 'Section') && validOpts.length > 0) {
+      return { notStarted: true };
+    }
+    return { wait: true };
+  }
+  if (namesMatch(selected(f), wanted)) continue;
+  window.__oldGrid = grid ? [grid, grid.innerHTML] : null;
+  f.selectedIndex = opt.index;
+  f.dispatchEvent(new Event('change', { bubbles: true }));
+  return { changed: true };
+}
+
+if (prepOnly) {
+  const sf = field('Subject');
+  return sf && !sf.disabled && sf.options.length > 1 ? { ready: true } : { wait: true };
+}
+
+const old = window.__oldGrid;
+if (!grid || !grid.getClientRects().length) return { wait: true };
+if (old && old[0] === grid && old[1] === grid.innerHTML) return { wait: true };
+
+const rawRows = [...grid.rows];
+const rows = rawRows.map(r => [...r.cells].map(c => norm(c.textContent)));
+const rowIdx = rows.findIndex(r => r[0] === roll);
+if (rowIdx === -1) return { wait: true };
+const row = rows[rowIdx];
+
+const hdrIdx = rows.findIndex(r => r.length === row.length && /roll/i.test(r[0]));
+if (hdrIdx === -1) return { wait: true };
+const headers = rows[hdrIdx];
+if (!/attended/i.test(headers[headers.length - 2]) || !/total/i.test(headers[headers.length - 1])) {
+  return { wait: true };
+}
+
+const headerParts = [...rawRows[hdrIdx].cells].map(cellParts);
+return {
+  headers,
+  headerParts,
+  row,
+  subject: selected(field('Subject')),
+  section: selected(field('Section')),
+};
+"""
+
+PARALLEL_FETCH_JS = r"""
+const [subjects, section, roll] = arguments;
+window.__oltDone = false;
+window.__oltOut = {};
+
+(async () => {
+  const norm = v => String(v || '').replace(/\s+/g, ' ').trim();
+  const clean = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const loose = v => clean(v).replace(/s/g, '');
+  const namesMatch = (a, b) => {
+    const ca = clean(a), cb = clean(b);
+    if (!ca || !cb) return false;
+    if (ca === cb) return true;
+    const la = loose(a), lb = loose(b);
+    return la === lb || (la && lb && (la.includes(lb) || lb.includes(la)));
+  };
+
+  const findOpt = (sel, wanted) => {
+    const opts = [...(sel?.options || [])].filter(o => o.value !== '' && !o.disabled);
+    const wLower = norm(wanted).toLowerCase();
+    return (
+      opts.find(o => norm(o.text).toLowerCase() === wLower) ||
+      opts.find(o => clean(o.text) === clean(wanted) || clean(o.value) === clean(wanted)) ||
+      opts.find(o => loose(o.text) === loose(wanted) || loose(o.value) === loose(wanted)) ||
+      opts.find(o => namesMatch(o.text, wanted))
+    );
+  };
+
+  const cellParts = cell => {
+    const clone = cell.cloneNode(true);
+    clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+    return (clone.textContent || '')
+      .split(/\r?\n/)
+      .map(s => norm(s))
+      .filter(Boolean);
+  };
+
+  const extract = (doc, wantedSubj) => {
+    const form = doc.querySelector('#attendanceForm');
+    const grid = form?.querySelector('table[id$="GridViewAttendanceMerged"]');
+    if (!grid) return null;
+
+    const subj = norm(form.querySelector('select[name="Selector.Subject"]')?.selectedOptions?.[0]?.text);
+    const sec = norm(form.querySelector('select[name="Selector.Section"]')?.selectedOptions?.[0]?.text);
+    if (!namesMatch(subj, wantedSubj) || !namesMatch(sec, section)) return null;
+
+    const rawRows = [...grid.rows];
+    const rows = rawRows.map(r => [...r.cells].map(c => norm(c.textContent)));
+    const rowIdx = rows.findIndex(r => r[0] === roll);
+    if (rowIdx === -1) return null;
+    const row = rows[rowIdx];
+
+    const hdrIdx = rows.findIndex(r => r.length === row.length && /roll/i.test(r[0]));
+    if (hdrIdx === -1) return null;
+    const headers = rows[hdrIdx];
+    if (!/attended/i.test(headers[headers.length - 2]) || !/total/i.test(headers[headers.length - 1])) {
+      return null;
+    }
+
+    const headerParts = [...rawRows[hdrIdx].cells].map(cellParts);
+    return { headers, headerParts, row, subject: subj, section: sec };
+  };
+
+  const postForm = async (formEl, fieldName, value) => {
+    const fd = new FormData(formEl);
+    fd.set(fieldName, value);
+    if (fd.has('__EVENTTARGET')) {
+      fd.set('__EVENTTARGET', fieldName);
+      fd.set('__EVENTARGUMENT', '');
+    }
+    const action = formEl.getAttribute('action') || location.href;
+    const method = (formEl.getAttribute('method') || 'post').toLowerCase();
+    const params = new URLSearchParams();
+    for (const [k, v] of fd.entries()) {
+      if (typeof v === 'string') params.append(k, v);
+    }
+    const isGet = method === 'get';
+    const res = await fetch(isGet ? action.split('?')[0] + '?' + params : action, {
+      method: method.toUpperCase(),
+      credentials: 'same-origin',
+      headers: isGet ? {} : { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: isGet ? undefined : params.toString(),
+    });
+    return res.ok ? new DOMParser().parseFromString(await res.text(), 'text/html') : null;
+  };
+
+  const baseForm = document.querySelector('#attendanceForm');
+  const subjSel = baseForm?.querySelector('select[name="Selector.Subject"]');
+  if (!baseForm || !subjSel) {
+    window.__oltDone = true;
+    return;
+  }
+
+  const fetchOne = async (wantedSubj) => {
+    try {
+      const opt = findOpt(subjSel, wantedSubj);
+      if (!opt) return { notStarted: true };
+
+      const doc1 = await postForm(baseForm, 'Selector.Subject', opt.value);
+      if (!doc1) return null;
+
+      const direct = extract(doc1, wantedSubj);
+      if (direct) return direct;
+
+      const form1 = doc1.querySelector('#attendanceForm');
+      const secSel = form1?.querySelector('select[name="Selector.Section"]');
+      const secOpt = findOpt(secSel, section);
+      if (!form1 || !secOpt) return null;
+
+      const doc2 = await postForm(form1, 'Selector.Section', secOpt.value);
+      return doc2 ? extract(doc2, wantedSubj) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const results = await Promise.all(subjects.map(async s => [s, await fetchOne(s)]));
+  for (const [s, data] of results) {
+    if (data) window.__oltOut[s] = data;
+  }
+  window.__oltDone = true;
+})();
+"""
+
+
+def run_step(page, term: str, section: str, username: str, subject: str = "", prep_only: bool = False):
+    timeout = PREP_TIMEOUT if prep_only else SUBJECT_TIMEOUT
+    deadline = time.monotonic() + timeout
+
+    while time.monotonic() < deadline:
+        try:
+            res = page.run_js(
+                STEP_JS, OLT_PROGRAM, term, subject, section, username, prep_only
+            )
+        except ContextLostError:
+            time.sleep(0.1)
             continue
-        for opt in select_el.find_all("option"):
-            val = opt.get("value")
-            if val is None or val == "":
+
+        if isinstance(res, dict):
+            if res.get("error"):
+                raise RuntimeError("Unexpected OLT destination")
+            if res.get("challenge"):
+                wait_portal(page, wait=CLOUDFLARE_WAIT)
                 continue
-            text = re.sub(r"\s+", " ", opt.get_text()).strip()
-            options.append({"value": val, "text": text})
-    return options
+            if res.get("notStarted") or res.get("ready") or "row" in res:
+                return res
+            time.sleep(0.15 if res.get("changed") else 0.08)
+        else:
+            time.sleep(0.1)
+
+    if prep_only:
+        raise PortalTimeoutError("Timed out loading Program/Term dropdowns")
+    return {"notStarted": True}
 
 
-def normalize_name(value) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+def fetch_parallel(page, subjects: list, section: str, username: str) -> dict:
+    try:
+        page.run_js(PARALLEL_FETCH_JS, subjects, section, username)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if page.run_js("return window.__oltDone === true;"):
+                return page.run_js("return window.__oltOut || {};") or {}
+            time.sleep(0.05)
+    except Exception:
+        pass
+    return {}
 
 
-def loose_name(value) -> str:
-    return normalize_name(value).replace("s", "")
-
-
-def resolve_subject_value(subject: str, options: list):
-    if not options:
-        return subject, False
-    norm = normalize_name(subject)
-    loose = loose_name(subject)
-    for o in options:
-        if normalize_name(o["text"]) == norm or normalize_name(o["value"]) == norm:
-            return o["value"], True
-    for o in options:
-        if loose_name(o["text"]) == loose or loose_name(o["value"]) == loose:
-            return o["value"], True
-    for o in options:
-        opt_name = loose_name(o["text"])
-        if opt_name and (opt_name in loose or loose in opt_name):
-            return o["value"], True
-    return subject, False
-
-
-def not_started_result():
-    return {"classes": [], "attended": 0, "total": 0, "percentage": None, "notStarted": True}
+# ============================================================
+# FORMAT ATTENDANCE RESPONSE (EXACT OLD API SCHEMA)
+# ============================================================
+def not_started_result() -> dict:
+    return {
+        "classes": [],
+        "attended": 0,
+        "total": 0,
+        "percentage": None,
+        "notStarted": True,
+    }
 
 
 def parse_integer(value) -> int:
@@ -142,59 +513,38 @@ def parse_integer(value) -> int:
     return int(m.group()) if m else 0
 
 
-def extract_attendance(html: str, roll_no: str):
-    soup = BeautifulSoup(html or "", "html.parser")
-    table = soup.find("table", id=TABLE_ID)
-    if not table:
-        return None
+def parse_class_header(parts: list) -> dict:
+    if len(parts) >= 3:
+        return {"class": parts[0], "date": parts[1], "time": parts[2]}
+    full_text = " ".join(parts).strip()
+    m = re.search(r"(\d+)\s+(\d{2}-\d{2}-\d{2})\s+(\d{2}:\d{2})", full_text)
+    if m:
+        return {"class": m.group(1), "date": m.group(2), "time": m.group(3)}
+    return {"class": full_text, "date": "", "time": ""}
 
-    rows = table.find_all("tr")
-    if len(rows) < 2:
-        return None
 
-    header_cells = rows[0].find_all("th")
-    classes = []
-    for cell in header_cells[2:-2]:
-        header_soup = BeautifulSoup(str(cell), "html.parser")
-        for br in header_soup.find_all("br"):
-            br.replace_with("\n")
-        parts = [p.strip() for p in header_soup.get_text().split("\n") if p.strip()]
-        if len(parts) >= 3:
-            classes.append({"class": parts[0], "date": parts[1], "time": parts[2]})
-        else:
-            full_text = re.sub(r"\s+", " ", cell.get_text(" ", strip=True)).strip()
-            m = re.search(r"(\d+)\s+(\d{2}-\d{2}-\d{2})\s+(\d{2}:\d{2})", full_text)
-            if m:
-                classes.append({"class": m.group(1), "date": m.group(2), "time": m.group(3)})
-            else:
-                classes.append({"class": full_text, "date": "", "time": ""})
-
-    if not classes:
+def format_report(report: dict) -> dict:
+    if not report or report.get("notStarted") or "row" not in report:
         return not_started_result()
 
-    expected_roll = str(roll_no).strip()
-    user_row = None
-    for row in rows[1:]:
-        cells = row.find_all("td")
-        if cells and re.sub(r"\s+", " ", cells[0].get_text(" ", strip=True)).strip() == expected_roll:
-            user_row = cells
-            break
+    headers = report["headers"]
+    header_parts = report.get("headerParts") or [[h] for h in headers]
+    row = report["row"]
 
-    if user_row is None:
-        return None
-    if len(user_row) < len(classes) + 4:
+    if len(row) < 4 or len(headers) != len(row):
+        return not_started_result()
+
+    class_headers = header_parts[2:-2]
+    if not class_headers:
         return not_started_result()
 
     attendance_values = []
-    for idx in range(2, len(user_row) - 2):
-        ci = idx - 2
-        if ci >= len(classes):
-            break
-        status = re.sub(r"\s+", " ", user_row[idx].get_text("", strip=True)).strip()
-        attendance_values.append({**classes[ci], "status": status})
+    for parts, status in zip(class_headers, row[2:-2]):
+        info = parse_class_header(parts)
+        attendance_values.append({**info, "status": str(status or "").strip()})
 
-    attended = parse_integer(user_row[-2].get_text(" ", strip=True))
-    total = parse_integer(user_row[-1].get_text(" ", strip=True))
+    attended = parse_integer(row[-2])
+    total = parse_integer(row[-1])
     percentage = f"{(attended / total) * 100:.2f}" if total else None
 
     return {
@@ -205,311 +555,59 @@ def extract_attendance(html: str, roll_no: str):
     }
 
 
-class DynamicLogin(Exception):
-    """The initial HTML requires rendering before a login can be attempted."""
-
-
-def is_cf_response(resp) -> bool:
-    if resp.headers.get("cf-mitigated"):
-        return True
-    if resp.status_code in (403, 503):
-        server = (resp.headers.get("server") or "").lower()
-        body = (resp.text or "").lower()
-        if "cloudflare" in server or "just a moment" in body or "attention required" in body:
-            return True
-    return False
-
-
 # ============================================================
-# TIER 1: FAST PATH VIA curl_cffi (~30 MB RAM, ~4 SECONDS)
+# CORE SCRAPER
 # ============================================================
-
-def scrape_olt_curl(username: str, password: str, section: str, term: str) -> dict:
+def scrape_olt(username: str, password: str, section: str, term: str) -> dict:
     resolved_term = term if term in TERMS else "Term-II"
     subjects = TERMS[resolved_term]
     clean_section = str(section or "A").strip().upper()
-    t0 = time.time()
+    t0 = time.monotonic()
 
-    session = cf_requests.Session(impersonate="firefox")
-    session.headers.update({"Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8"})
+    page = launch_browser()
+    try:
+        login(page, username, password)
+        del password
 
-    def postback(state: dict, field: str, value: str) -> str:
-        data = dict(state)
-        data[field] = value
-        data["ctl00$ToolkitScriptManager1"] = f"ctl00$UpdatePanel1|{field}"
-        data["__EVENTTARGET"] = field
-        data["__EVENTARGUMENT"] = ""
-        data["__LASTFOCUS"] = ""
-        data["__ASYNCPOST"] = "true"
-        r = session.post(
-            ATTENDANCE_URL,
-            data=data,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
-                "Cache-Control": "no-cache",
-                "X-MicrosoftAjax": "Delta=true",
-                "X-Requested-With": "XMLHttpRequest",
-                "Origin": BASE_URL,
-                "Referer": ATTENDANCE_URL,
-            },
-            allow_redirects=False,
-            timeout=15,
-        )
-        if is_cf_response(r):
-            raise RuntimeError(f"CLOUDFLARE_BLOCK:curl_cffi dropdown blocked (HTTP {r.status_code}, ray: {r.headers.get('cf-ray', 'n/a')})")
-        update_state(state, r.text)
-        state[field] = value
-        return r.text
+        page.get(ATTENDANCE_URL)
+        wait_portal(page)
 
-    r1 = session.get(LOGIN_URL, allow_redirects=True, timeout=15)
-    log(f"curl_cffi GET login: HTTP {r1.status_code} ({time.time() - t0:.1f}s) ray={r1.headers.get('cf-ray', 'n/a')}")
-    if is_cf_response(r1):
-        raise RuntimeError(f"CLOUDFLARE_BLOCK:curl_cffi GET blocked (HTTP {r1.status_code}, ray: {r1.headers.get('cf-ray', 'n/a')})")
-
-    if r1.status_code != 200 or urlsplit(r1.url).netloc != urlsplit(BASE_URL).netloc:
-        raise RuntimeError("Unexpected OLT login response")
-    state = parse_full_form(r1.text)
-    if not state.get("__VIEWSTATE") or "ctl00$Login1$LoginView1$Password" not in state:
-        raise DynamicLogin()
-
-    state["ctl00$Login1$LoginView1$UserName"] = username
-    state["ctl00$Login1$LoginView1$Password"] = password
-    state["ctl00$Login1$TextBoxIP"] = ""
-    state["ctl00$Login1$TextBoxOTP"] = ""
-    state["ctl00$ToolkitScriptManager1"] = "ctl00$UpdatePanel1|ctl00$Login1$LoginView1$ButtonLogin"
-    state["__EVENTTARGET"] = "ctl00$Login1$LoginView1$ButtonLogin"
-    state["__EVENTARGUMENT"] = ""
-    state["__LASTFOCUS"] = ""
-    state["__ASYNCPOST"] = "true"
-
-    r2 = session.post(
-        LOGIN_URL,
-        data=state,
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
-            "Cache-Control": "no-cache",
-            "X-MicrosoftAjax": "Delta=true",
-            "X-Requested-With": "XMLHttpRequest",
-            "Origin": BASE_URL,
-            "Referer": LOGIN_URL,
-        },
-        allow_redirects=False,
-        timeout=15,
-    )
-    log(f"curl_cffi POST login: HTTP {r2.status_code} ({time.time() - t0:.1f}s) ray={r2.headers.get('cf-ray', 'n/a')}")
-    if is_cf_response(r2):
-        raise RuntimeError(f"CLOUDFLARE_BLOCK:curl_cffi POST blocked (HTTP {r2.status_code}, ray: {r2.headers.get('cf-ray', 'n/a')})")
-
-    if r2.status_code >= 400:
-        raise RuntimeError("OLT login unavailable")
-    if "pageRedirect||" not in r2.text:
-        raise ValueError("INVALID_CREDS")
-
-    r3 = session.get(ATTENDANCE_URL, headers={"Referer": LOGIN_URL}, allow_redirects=True, timeout=15)
-    if is_cf_response(r3):
-        raise RuntimeError(f"CLOUDFLARE_BLOCK:curl_cffi attendance GET blocked (HTTP {r3.status_code})")
-
-    if r3.status_code != 200 or "__VIEWSTATE" not in r3.text:
-        raise RuntimeError("OLT attendance form unavailable")
-    state = parse_full_form(r3.text)
-    subject_options = get_subject_options(r3.text)
-
-    if state.get(PROGRAM_DROPDOWN) != OLT_PROGRAM:
-        html = postback(state, PROGRAM_DROPDOWN, OLT_PROGRAM)
-        opts = get_subject_options(html)
-        if opts:
-            subject_options = opts
-
-    if state.get(TERM_DROPDOWN) != resolved_term:
-        html = postback(state, TERM_DROPDOWN, resolved_term)
-        opts = get_subject_options(html)
-        if opts:
-            subject_options = opts
-
-    results = {}
-    for subject in subjects:
-        resolved_val, matched = resolve_subject_value(subject, subject_options)
-        candidates = (
-            [str(resolved_val)]
-            if matched
-            else list(dict.fromkeys([str(resolved_val), str(resolved_val).strip(), str(resolved_val).strip() + " "]))
-        )
-        attendance_data = None
-        for candidate in candidates:
-            postback(state, SUBJECT_DROPDOWN, candidate)
-            section_html = postback(state, SECTION_DROPDOWN, clean_section)
-            attendance_data = extract_attendance(section_html, username)
-            if attendance_data is not None:
-                break
-        results[subject] = attendance_data if attendance_data is not None else not_started_result()
-
-    log(f"curl_cffi SUCCESS in {time.time() - t0:.1f}s")
-    return {"success": True, "results": results, "section": clean_section, "term": resolved_term}
-
-
-# ============================================================
-# TIER 2: RENDER JAVASCRIPT-DEPENDENT OLT FORMS
-# ============================================================
-
-def dropdown_postback_browser(page, state: dict, field: str, value: str) -> str:
-    data = dict(state)
-    data[field] = value
-    data["ctl00$ToolkitScriptManager1"] = f"ctl00$UpdatePanel1|{field}"
-    data["__EVENTTARGET"] = field
-    data["__EVENTARGUMENT"] = ""
-    data["__LASTFOCUS"] = ""
-    data["__ASYNCPOST"] = "true"
-
-    body_str = urlencode(data)
-    res = page.evaluate(
-        """({ targetUrl, bodyStr }) => new Promise((resolve, reject) => {
-            const xhr = new XMLHttpRequest();
-            xhr.open('POST', targetUrl, true);
-            xhr.withCredentials = true;
-            xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=utf-8');
-            xhr.setRequestHeader('Cache-Control', 'no-cache');
-            xhr.setRequestHeader('X-MicrosoftAjax', 'Delta=true');
-            xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
-            xhr.onload = () => resolve({
-                status: xhr.status,
-                cfMitigated: xhr.getResponseHeader('cf-mitigated') || '',
-                cfRay: xhr.getResponseHeader('cf-ray') || '',
-                text: xhr.responseText || ''
-            });
-            xhr.timeout = 12000;
-            xhr.ontimeout = () => reject(new Error('OLT dropdown timeout'));
-            xhr.onerror = () => reject(new Error('XHR error during OLT dropdown postback'));
-            xhr.send(bodyStr);
-        })""",
-        {"targetUrl": ATTENDANCE_URL, "bodyStr": body_str},
-    )
-
-    if res["cfMitigated"] or res["status"] in (403, 503):
-        raise RuntimeError(
-            f"CLOUDFLARE_BLOCK:Dropdown POST blocked (HTTP {res['status']}, ray: {res['cfRay']})"
-        )
-
-    if res["status"] != 200:
-        raise RuntimeError("Attendance dropdown unavailable")
-    update_state(state, res["text"])
-    state[field] = value
-    return res["text"]
-
-
-@contextmanager
-def browser_page():
-    with sync_playwright() as driver:
-        browser = driver.chromium.launch(headless=True, timeout=15000)
-        try:
-            page = browser.new_page()
-            page.set_default_timeout(12000)
-            yield page
-        finally:
-            browser.close()
-
-
-def check_page(page, response):
-    if not response or not page.url.startswith(BASE_URL + "/"):
-        raise RuntimeError("Unexpected OLT destination")
-    if (response.headers.get("cf-mitigated") or response.status in (403, 503)
-            or "just a moment" in page.title().lower()):
-        raise RuntimeError("CLOUDFLARE_BLOCK:Interactive verification required")
-    if response.status != 200:
-        raise RuntimeError("OLT unavailable")
-
-
-def scrape_olt_browser(username: str, password: str, section: str, term: str) -> dict:
-    resolved_term = term if term in TERMS else "Term-II"
-    subjects = TERMS[resolved_term]
-    clean_section = str(section or "A").strip().upper()
-    t0 = time.time()
-
-    log("Rendering the OLT login form")
-    with browser_page() as page:
-        res = page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=18000)
-        check_page(page, res)
-        user_input = page.locator(
-            'input[name="ctl00$Login1$LoginView1$UserName"], #ctl00_Login1_LoginView1_UserName'
-        ).first
-        pass_input = page.locator(
-            'input[name="ctl00$Login1$LoginView1$Password"], #ctl00_Login1_LoginView1_Password'
-        ).first
-        login_btn = page.locator(
-            '#ctl00_Login1_LoginView1_ButtonLogin, [name="ctl00$Login1$LoginView1$ButtonLogin"], input[type="submit"], button[type="submit"]'
-        ).first
-
-        user_input.wait_for(state="visible")
-        pass_input.wait_for(state="visible")
-        # Never submit saved credentials after a redirect to another origin.
-        if not page.url.startswith(BASE_URL + "/") or not pass_input.evaluate(
-            "input => input.form && new URL(input.form.action).origin === location.origin"
-        ):
-            raise RuntimeError("Unexpected OLT login destination")
-        user_input.fill(username)
-        pass_input.fill(password)
-
-        with page.expect_response(
-            lambda r: r.url.startswith(BASE_URL + "/") and r.request.method == "POST",
-            timeout=15000,
-        ) as resp_info:
-            login_btn.click()
-
-        login_res = resp_info.value
-        log(f"OLT login submission HTTP {login_res.status}")
-        if login_res.headers.get("cf-mitigated") or login_res.status in (403, 503):
-            raise RuntimeError("CLOUDFLARE_BLOCK:Verification required")
-        if login_res.status >= 400:
-            raise RuntimeError("OLT login unavailable")
-        # The login page can navigate before the AJAX response body is available.
-        # Wait for the destination instead of reading a discarded response.
-        try:
-            page.wait_for_url(ATTENDANCE_URL + "**", timeout=10000, wait_until="domcontentloaded")
-        except BrowserTimeout:
-            if page.get_by_text(re.compile("invalid (username|password|credentials)", re.I)).first.is_visible():
-                raise ValueError("INVALID_CREDS")
-            raise
-        page.locator('input[name="__VIEWSTATE"]').first.wait_for(state="attached")
-        att_html = page.content()
-        state = parse_full_form(att_html)
-        subject_options = get_subject_options(att_html)
-
-        if state.get(PROGRAM_DROPDOWN) != OLT_PROGRAM:
-            html = dropdown_postback_browser(page, state, PROGRAM_DROPDOWN, OLT_PROGRAM)
-            opts = get_subject_options(html)
-            if opts:
-                subject_options = opts
-
-        if state.get(TERM_DROPDOWN) != resolved_term:
-            html = dropdown_postback_browser(page, state, TERM_DROPDOWN, resolved_term)
-            opts = get_subject_options(html)
-            if opts:
-                subject_options = opts
+        run_step(page, resolved_term, clean_section, username, prep_only=True)
+        fast = fetch_parallel(page, subjects, clean_section, username)
 
         results = {}
+        fast_count = 0
         for subject in subjects:
-            resolved_val, matched = resolve_subject_value(subject, subject_options)
-            candidates = (
-                [str(resolved_val)]
-                if matched
-                else list(dict.fromkeys([str(resolved_val), str(resolved_val).strip(), str(resolved_val).strip() + " "]))
-            )
-            attendance_data = None
-            for candidate in candidates:
-                dropdown_postback_browser(page, state, SUBJECT_DROPDOWN, candidate)
-                section_html = dropdown_postback_browser(page, state, SECTION_DROPDOWN, clean_section)
-                attendance_data = extract_attendance(section_html, username)
-                if attendance_data is not None:
-                    break
-            results[subject] = attendance_data if attendance_data is not None else not_started_result()
+            raw = fast.get(subject)
+            if raw is not None:
+                fast_count += 1
+            else:
+                raw = run_step(page, resolved_term, clean_section, username, subject=subject)
+            results[subject] = format_report(raw)
 
-        log(f"Browser SUCCESS in {time.time() - t0:.1f}s")
-        return {"success": True, "results": results, "section": clean_section, "term": resolved_term}
+        log(
+            f"Fetch SUCCESS in {time.monotonic() - t0:.2f}s "
+            f"(fast={fast_count}/{len(subjects)}, term={resolved_term})"
+        )
+        return {
+            "success": True,
+            "results": results,
+            "section": clean_section,
+            "term": resolved_term,
+        }
+    finally:
+        try:
+            page.quit()
+        except Exception:
+            pass
 
 
-
+# ============================================================
+# FASTAPI ROUTES
+# ============================================================
 @app.api_route("/", methods=["GET", "HEAD"])
 def health():
-    return {"ok": True, "service": "olt-camoufox-relay", "version": 2}
+    return {"ok": True, "service": "olt-drission-relay", "version": 3}
 
 
 @app.post("/api/olt-fetch")
@@ -520,32 +618,35 @@ def olt_fetch(payload: FetchRequest, x_relay_secret: str = Header(default="")):
 
     username = payload.username.strip()
 
-    args = (username, payload.password, payload.section, payload.term)
+    if not browser_lock.acquire(timeout=5):
+        return JSONResponse(
+            status_code=429,
+            content={
+                "code": "SERVER_BUSY",
+                "error": "Attendance service is busy. Please try again shortly.",
+            },
+        )
+
     try:
-        try:
-            data = scrape_olt_curl(*args)
-        except DynamicLogin:
-            # Only switch before a login is submitted. Never resubmit a user's credentials.
-            if not browser_lock.acquire(timeout=5):
-                return JSONResponse(status_code=429, content={
-                    "code": "SERVER_BUSY", "error": "Attendance service is busy. Please try again shortly."
-                })
-            try:
-                data = scrape_olt_browser(*args)
-            finally:
-                browser_lock.release()
+        data = scrape_olt(username, payload.password, payload.section, payload.term)
         return JSONResponse(status_code=200, content=data)
     except Exception as err:
-        # Do not log form values, session cookies, or browser exception payloads.
         log(f"Attendance request failed ({type(err).__name__})")
         if isinstance(err, ValueError) and str(err) == "INVALID_CREDS":
-            return JSONResponse(status_code=400, content={"code": "INVALID_CREDS", "error": "Invalid OLT Credentials"})
+            return JSONResponse(
+                status_code=400,
+                content={"code": "INVALID_CREDS", "error": "Invalid OLT Credentials"},
+            )
+
         code = "RELAY_ERROR"
         message = "OLT could not load the attendance form. Try opening attendance in OLT."
-        if str(err).startswith("CLOUDFLARE_BLOCK:"):
+        if isinstance(err, CloudflareBlockError) or str(err).startswith("CLOUDFLARE_BLOCK:"):
             code = "CLOUDFLARE_BLOCK"
             message = "OLT requires interactive verification. Open the OLT portal to view attendance."
-        elif isinstance(err, BrowserTimeout):
+        elif isinstance(err, (PortalTimeoutError, TimeoutError)):
             code = "OLT_TIMEOUT"
             message = "OLT took too long to load. Please try again later or open OLT directly."
+
         return JSONResponse(status_code=502, content={"code": code, "error": message})
+    finally:
+        browser_lock.release()
