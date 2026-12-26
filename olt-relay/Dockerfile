@@ -2,18 +2,17 @@ FROM python:3.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+    CHROME_PATH=/usr/bin/chromium
 
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    chromium \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
-    && python -m playwright install --with-deps --only-shell chromium \
-    && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir -r requirements.txt
 
 RUN useradd -m -u 1000 appuser
 
@@ -23,7 +22,8 @@ USER appuser
 ENV HOME=/home/appuser \
     PATH=/home/appuser/.local/bin:$PATH
 
-RUN python -c "from playwright.sync_api import sync_playwright; driver = sync_playwright().start(); driver.chromium.launch(headless=True).close(); driver.stop()"
+RUN python -c "from app import launch_browser; p = launch_browser(); p.quit()" \
+    && rm -rf /tmp/DrissionPage
 
 EXPOSE 10000
 
