@@ -1,11 +1,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createOltRelay } = require('./oltRelay');
+const { createOltRelay, isHealthyRelay } = require('./oltRelay');
 
 const primary = 'https://iimt-docker.onrender.com/';
 const secondary = 'https://iimt-docker-fallback.onrender.com/';
 const suspended = { status: 503, data: '<title>Service Suspended</title>' };
-const healthy = { status: 200, data: { ok: true, service: 'olt-camoufox-relay' } };
+const healthy = { status: 200, data: { ok: true, service: 'olt-camoufox-relay', version: 2 } };
+const healthyV3 = { status: 200, data: { ok: true, service: 'olt-drission-relay', version: 3 } };
+const healthyGeneric = { status: 200, data: { ok: true, service: 'olt-relay', version: 3 } };
 const success = { status: 200, data: { success: true, results: {} } };
 const request = { username: 'sample', password: 'test-only', term: 'Term-II', section: 'C' };
 
@@ -106,6 +108,48 @@ test('no credential submission or new selection when both relays are unavailable
     const f = fixture();
     f.health[primary] = suspended;
     f.health[secondary] = { status: 200, data: '<html>loading...</html>' };
+    await assert.rejects(f.start().fetchAttendance(request), { code: 'RELAY_ERROR' });
+    assert.equal(f.posts.length, 0);
+    assert.equal(f.saved(), undefined);
+});
+
+test('supports v3, generic, and mixed-version relay health responses', async () => {
+    const f = fixture();
+    f.health[primary] = healthy;
+    f.health[secondary] = healthyV3;
+    const relay = f.start();
+    assert.equal(await relay.ping(), 'primary');
+
+    f.health[primary] = suspended;
+    assert.equal(await relay.ping(), 'secondary');
+    assert.equal(await relay.fetchAttendance(request), success);
+    assert.equal(f.posts.at(-1).url, secondary + 'api/olt-fetch');
+
+    f.health[primary] = healthyGeneric;
+    f.health[secondary] = suspended;
+    assert.equal(await relay.ping(), 'primary');
+    assert.equal(relay.active, 'primary');
+});
+
+test('rejects unknown services, non-ok payloads, and HTML suspension pages', async () => {
+    assert.equal(isHealthyRelay(healthy), true);
+    assert.equal(isHealthyRelay(healthyV3), true);
+    assert.equal(isHealthyRelay(healthyGeneric), true);
+
+    for (const bad of [
+        { status: 200, data: { ok: true, service: 'unknown-relay', version: 3 } },
+        { status: 200, data: { ok: false, service: 'olt-drission-relay', version: 3 } },
+        { status: 200, data: '<html>This service has been suspended</html>' },
+        { status: 200, data: null },
+        { status: 200, data: [] },
+        { status: 503, data: { ok: true, service: 'olt-drission-relay', version: 3 } }
+    ]) {
+        assert.equal(isHealthyRelay(bad), false);
+    }
+
+    const f = fixture();
+    f.health[primary] = { status: 200, data: { ok: true, service: 'unknown-relay', version: 3 } };
+    f.health[secondary] = { status: 200, data: '<html>This service has been suspended</html>' };
     await assert.rejects(f.start().fetchAttendance(request), { code: 'RELAY_ERROR' });
     assert.equal(f.posts.length, 0);
     assert.equal(f.saved(), undefined);

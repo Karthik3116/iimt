@@ -4,6 +4,22 @@ const routeKey = { _id: 'oltRelay' };
 const defaultPrimary = 'https://iimt-docker.onrender.com';
 const defaultSecondary = 'https://iimt-docker-fallback.onrender.com';
 
+const validServices = new Set([
+    'olt-camoufox-relay',
+    'olt-drission-relay',
+    'olt-relay'
+]);
+
+function isHealthyRelay(response) {
+    const data = response?.data;
+    return response?.status === 200 &&
+        data !== null &&
+        typeof data === 'object' &&
+        !Array.isArray(data) &&
+        data.ok === true &&
+        validServices.has(data.service);
+}
+
 function endpoint(value, secret) {
     const url = new URL(value.trim());
     if (url.username || url.password || (url.protocol !== 'https:' &&
@@ -33,8 +49,7 @@ function createOltRelay({ routingStore, env = process.env, http = axios }) {
         try {
             // A sleeping Render service can take close to a minute to wake.
             const response = await http.get(relays[name].health, { timeout: 60000, maxRedirects: 0 });
-            return response.status === 200 && response.data?.ok === true &&
-                response.data.service === 'olt-camoufox-relay';
+            return isHealthyRelay(response);
         } catch {
             return false;
         }
@@ -133,4 +148,4 @@ function createOltRelay({ routingStore, env = process.env, http = axios }) {
     };
 }
 
-module.exports = { createOltRelay };
+module.exports = { createOltRelay, isHealthyRelay };
