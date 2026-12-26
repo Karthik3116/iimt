@@ -76,24 +76,70 @@ const strictLimiter = rateLimit({
 
 // --- 1. MONGODB CONNECTION & SCHEMAS ---
 const MONGO_URI = process.env.MONGO_URI;
+const backendUrls = {
+    primary: 'https://iimt-7iy6.onrender.com',
+    secondary: 'https://iimt-yfro.onrender.com'
+};
+const backendRole = process.env.BACKEND_ROLE || Object.keys(backendUrls).find(
+    name => backendUrls[name] === process.env.RENDER_EXTERNAL_URL?.replace(/\/+$/, '')
+);
+const routingStore = () => mongoose.connection.db.collection('backendRouting');
+const routeKey = { _id: 'active' };
 
 app.get('/health/ready', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
         if (mongoose.connection.readyState !== 1) throw new Error('Disconnected');
-        await mongoose.connection.db.command({ ping: 1 });
-        res.json({ ready: true });
+        const route = await routingStore().findOne(routeKey);
+        res.json({ ready: true, active: route?.active ?? 'primary' });
     } catch {
         res.status(503).json({ ready: false });
     }
 });
 
+// Only the live standby can promote itself. The caller cannot choose a
+// destination or supply a URL. Coalesce reports and check the peer ourselves.
+let takeover;
+async function verifyTakeover() {
+    const db = routingStore();
+    const peer = backendRole === 'primary' ? 'secondary' : 'primary';
+    const route = await db.findOne(routeKey);
+    if ((route?.active ?? 'primary') !== peer) return backendRole;
+    if (route?.checkAfter > new Date()) return peer;
+
+    try {
+        const response = await fetch(backendUrls[peer] + '/health/ready', {
+            signal: AbortSignal.timeout(8000), redirect: 'error'
+        });
+        if (response.ok && (await response.json()).ready === true) return peer;
+    } catch { /* Peer unreachable. */ }
+
+    if (!route) {
+        await db.updateOne(routeKey, { $setOnInsert: { active: 'primary', revision: 0 } }, { upsert: true });
+    }
+    const result = await db.updateOne({
+        ...routeKey, active: peer, revision: route?.revision ?? 0,
+        $or: [{ checkAfter: { $exists: false } }, { checkAfter: { $lte: new Date() } }]
+    }, {
+        $set: { active: backendRole, switchedAt: new Date(), checking: false, checkAfter: new Date(Date.now() + 10000) },
+        $inc: { revision: 1 }
+    });
+    return result.modifiedCount ? backendRole : (await db.findOne(routeKey)).active;
+}
+
+app.post('/health/takeover', rateLimit({ windowMs: 60000, max: 10 }), async (req, res) => {
+    if (!Object.hasOwn(backendUrls, backendRole) || mongoose.connection.readyState !== 1) {
+        return res.sendStatus(503);
+    }
+    takeover ??= verifyTakeover().finally(() => { takeover = undefined; });
+    res.json({ active: await takeover });
+});
+
 async function isActiveBackend() {
-    const role = process.env.BACKEND_ROLE;
-    if (!role) return true; // standalone development
+    if (!backendRole) return true; // standalone development
     await mongoose.connection.asPromise();
-    const route = await mongoose.connection.db.collection('backendRouting').findOne({ _id: 'active' });
-    return role === (route?.active ?? 'primary');
+    const route = await routingStore().findOne(routeKey);
+    return backendRole === (route?.active ?? 'primary');
 }
 
 console.log("Trying to connect with the DB...");

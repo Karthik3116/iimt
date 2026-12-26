@@ -51,3 +51,94 @@ test('parallel API failures share one check and retry on the backup', async t =>
   await api.get(url);
   assert.equal(calls, 2);
 });
+
+test('resolver 503 and preflight failure retry credential save once, then reuse backup', async t => {
+  const storage = new Map();
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: key => storage.get(key),
+    setItem: (key, value) => storage.set(key, value)
+  } });
+  t.after(() => {
+    if (oldStorage) Object.defineProperty(globalThis, 'localStorage', oldStorage);
+    else delete globalThis.localStorage;
+  });
+  const probes = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === '/api/backend') return new Response('Unavailable', { status: 503 });
+    probes.push([url, options.method ?? 'GET', options.body, options.headers]);
+    if (url.startsWith(origins.primary)) throw new TypeError('Failed to fetch');
+    return Response.json({ ready: true, active: 'primary' });
+  });
+  const attempts = [];
+  function openPage() {
+    const api = axios.create({ adapter: async config => {
+      attempts.push([config.url, config.data, config.headers.Authorization]);
+      if (config.url.startsWith(origins.primary)) throw Object.assign(new Error('Network Error'), { config });
+      return { data: {}, config, status: 200 };
+    } });
+    api.isCancel = axios.isCancel;
+    installRouting(api);
+    return api;
+  }
+  const path = '/api/user/olt-credentials';
+  const body = { username: 'sample', password: 'sample' };
+  await openPage().post(origins.primary + path, body, { headers: { Authorization: 'Bearer test' } });
+  await openPage().get(origins.primary + '/api/user/me');
+  assert.deepEqual(attempts, [
+    [origins.primary + path, JSON.stringify(body), 'Bearer test'],
+    [origins.secondary + path, JSON.stringify(body), 'Bearer test'],
+    [origins.secondary + '/api/user/me', undefined, undefined]
+  ]);
+  assert.deepEqual(probes, [
+    [origins.primary + '/health/ready', 'GET', undefined, undefined],
+    [origins.secondary + '/health/ready', 'GET', undefined, undefined],
+    [origins.secondary + '/health/takeover', 'POST', undefined, undefined]
+  ]);
+});
+
+test('healthy server rate limit does not replay requests or switch', async t => {
+  const urls = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    urls.push(url);
+    return url === '/api/backend' ? new Response(null, { status: 503 }) : Response.json({ ready: true });
+  });
+  const api = axios.create({ adapter: async config => {
+    throw Object.assign(new Error('Rate limited'), { config, response: { status: 429 } });
+  } });
+  api.isCancel = axios.isCancel;
+  installRouting(api);
+  await assert.rejects(api.get(origins.primary + '/api/todos'), /Rate limited/);
+  assert.deepEqual(urls, ['/api/backend', '/api/backend', origins.primary + '/health/ready']);
+});
+
+test('Vercel without MongoDB credentials discovers once and can fail back', async t => {
+  const { default: handler } = await import('./api/backend.js');
+  const { env } = await import('node:process');
+  const uri = env.MONGO_URI;
+  delete env.MONGO_URI;
+  t.after(() => { if (uri !== undefined) env.MONGO_URI = uri; });
+  let online = 'secondary';
+  let saved = 'primary';
+  const probes = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    probes.push(url);
+    if (!url.startsWith(origins[online])) return new Response(null, { status: 503 });
+    if (options.method === 'POST') saved = online;
+    return Response.json({ ready: true, active: saved });
+  });
+  function request(failed) {
+    return handler({ method: failed ? 'POST' : 'GET', body: { failed } }, {
+      setHeader() {}, json: data => data.active
+    });
+  }
+  assert.equal(await request(), 'secondary');
+  assert.equal(saved, 'secondary');
+  assert.equal(await request(), 'secondary');
+  assert.equal(probes.length, 3);
+  online = 'primary';
+  assert.equal(await request('secondary'), 'primary');
+  assert.equal(saved, 'primary');
+  assert.equal(await request(), 'primary');
+  assert.equal(probes.length, 6);
+});
