@@ -112,6 +112,21 @@ test('healthy server rate limit does not replay requests or switch', async t => 
   assert.deepEqual(urls, ['/api/backend', '/api/backend', origins.primary + '/health/ready']);
 });
 
+test('an OLT relay failure does not switch backends or replay the attendance request', async t => {
+  const resolver = t.mock.method(globalThis, 'fetch', async () => Response.json({ active: 'secondary' }));
+  const api = axios.create({ adapter: async config => {
+    assert.equal(config.url, origins.secondary + '/api/attendance/fetch');
+    assert.equal(config.timeout, 180000);
+    throw Object.assign(new Error('Relay unavailable'), {
+      config, response: { status: 502, data: { source: 'olt-relay' } }
+    });
+  } });
+  api.isCancel = axios.isCancel;
+  installRouting(api);
+  await assert.rejects(api.post(origins.primary + '/api/attendance/fetch', {}), /Relay unavailable/);
+  assert.equal(resolver.mock.callCount(), 1);
+});
+
 test('Vercel without MongoDB credentials discovers once and can fail back', async t => {
   const { default: handler } = await import('./api/backend.js');
   const { env } = await import('node:process');

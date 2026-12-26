@@ -40,7 +40,8 @@ export function installRouting(axios) {
     if (!config.url?.startsWith(origins.primary + '/api/')) return config;
     config.backend = await (pending || selected || select());
     config.url = config.url.replace(origins.primary, origins[config.backend]);
-    config.timeout ||= 90000;
+    // The backend can wake a standby relay before fetching attendance.
+    config.timeout ||= config.url.endsWith('/api/attendance/fetch') ? 180000 : 90000;
     return config;
   });
   axios.interceptors.response.use(response => {
@@ -52,7 +53,7 @@ export function installRouting(axios) {
   axios.interceptors.response.use(undefined, async error => {
     const config = error.config;
     const failed = config?.backend;
-    if (!failed || config.retried || axios.isCancel(error) ||
+    if (!failed || config.retried || error.response?.data?.source === 'olt-relay' || axios.isCancel(error) ||
         (error.response && error.response.status < 500 && ![403, 429].includes(error.response.status))) throw error;
     // A slow request may fail after a sibling already switched servers.
     const next = selected === failed ? await select(failed) : selected;
