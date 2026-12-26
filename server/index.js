@@ -522,6 +522,70 @@ app.post('/api/admin/data', strictLimiter, async (req, res) => {
     }
 });
 
+
+// Live architecture routing status for Admin Control Room
+app.post('/api/admin/routing-status', async (req, res) => {
+    try {
+        // Match your existing admin password verification
+        if (!req.body?.password || req.body.password !== process.env.ADMIN_PASSWORD) {
+            return res.status(401).json({ error: 'Invalid admin password' });
+        }
+
+        // Read your persisted/in-memory failover selections (adjust variable/model names if different)
+        // Example assumes SystemConfig stores { activeBackend: 'primary'|'secondary', activeDocker: 'primary'|'secondary' }
+        const cfg = (typeof SystemConfig !== 'undefined')
+            ? await SystemConfig.findOne().lean().catch(() => null)
+            : null;
+
+        const activeBackend = (cfg?.activeBackend || process.env.ACTIVE_BACKEND || 'primary').toLowerCase();
+        const servingInstance = (process.env.INSTANCE_ROLE || activeBackend).toLowerCase();
+        const activeDocker = (cfg?.activeDocker || cfg?.activeRelay || process.env.ACTIVE_DOCKER || 'primary').toLowerCase();
+
+        // Optional quick latency probe to active Docker relay
+        let dockerReachable = null;
+        let dockerLatencyMs = null;
+        if (typeof oltRelay?.ping === 'function') {
+            const t0 = Date.now();
+            try {
+                await oltRelay.ping();
+                dockerReachable = true;
+                dockerLatencyMs = Date.now() - t0;
+            } catch {
+                dockerReachable = false;
+            }
+        }
+
+        res.json({
+            activeBackend,                 // 'primary' | 'secondary'
+            servingInstance,               // which API instance actually answered this request
+            activeDocker,                  // 'primary' | 'secondary'
+            backendUrls: {
+                primary: process.env.PRIMARY_API_URL || 'https://iimt-7iy6.onrender.com',
+                secondary: process.env.SECONDARY_API_URL || 'https://iimt-yfro.onrender.com'
+            },
+            dockerUrls: {
+                primary: process.env.PRIMARY_DOCKER_URL || 'Primary Docker Relay',
+                secondary: process.env.SECONDARY_DOCKER_URL || 'Secondary Docker Relay'
+            },
+            mongo: {
+                connected: mongoose.connection.readyState === 1,
+                dbName: mongoose.connection.name || 'Shared MongoDB'
+            },
+            dockerHealth: {
+                reachable: dockerReachable,
+                latencyMs: dockerLatencyMs
+            },
+            olt: {
+                target: 'IIM Trichy OLT',
+                url: process.env.OLT_BASE_URL || 'OLT Portal'
+            },
+            checkedAt: new Date().toISOString()
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message || 'Failed to read routing status' });
+    }
+});
+
 app.post('/api/admin/user-details', strictLimiter, async (req, res) => {
     const { password, email } = req.body;
     if (password !== ADMIN_PASSWORD) {
