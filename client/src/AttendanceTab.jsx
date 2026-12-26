@@ -88,7 +88,7 @@ function AttendanceLoading() {
   const seconds = ticks / 4;
   const stage = [...STAGES].reverse().find(s => progress >= s.at).text;
   // Move to the next joke every 5 seconds
-  const joke = jokes[Math.floor(seconds / 5) % jokes.length];
+  const joke = jokes[Math.floor(seconds / 11) % jokes.length];
 
   return (
     <div role="status" style={{ maxWidth: 360, margin: '3rem auto', padding: '0 16px', textAlign: 'center' }}>
@@ -116,8 +116,7 @@ function AttendanceLoading() {
 
       {seconds >= 25 && (
         <p style={{ fontSize: '0.85rem' }}>
-          OLT is slower than usual. You can keep waiting, or{' '}
-          <a href={OLT_URL} target="_blank" rel="noopener noreferrer">open it directly</a>.
+          OLT is slower than usual. Boosting speed for you :`)`
         </p>
       )}
     </div>

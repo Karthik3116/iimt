@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import json
 import os
 import re
 import sys
@@ -56,10 +57,14 @@ BLOCKED_RESOURCE_PATTERNS = [
     "*.mp4", "*.webm", "*.mp3",
 ]
 
+# Cloudflare edge tokens contain zero student identity; keeping them prevents
+# repeated 10-15s Cloudflare JS challenges on Render's 0.1 vCPU.
+CF_COOKIE_NAMES = {"cf_clearance", "__cf_bm", "_cfuvid"}
+
 CLOUDFLARE_WAIT = 15
 FIRST_SUBJECT_TIMEOUT = 22
 SUBJECT_TIMEOUT = 10
-BROWSER_IDLE_TTL = 600  # close warm Chromium after 10 min idle
+BROWSER_IDLE_TTL = 3600  # keep warm for 1 hour to avoid 15s cold launches
 
 browser_lock = threading.Lock()
 _warm_page = None
@@ -143,25 +148,39 @@ def close_browser():
             pass
 
 
-def reset_session(page, navigate_blank: bool = False):
-    """Clear all student cookies and origin storage without blocking on about:blank load."""
-    try:
-        page.run_cdp("Network.clearBrowserCookies")
-    except Exception:
-        pass
+def clear_olt_session(page, clear_all_cookies: bool = False):
+    """Wipe all OLT auth cookies & browser storage while preserving Cloudflare clearance."""
+    if clear_all_cookies:
+        try:
+            page.run_cdp("Network.clearBrowserCookies")
+        except Exception:
+            pass
+    else:
+        try:
+            cookies = page.run_cdp("Network.getCookies", urls=[BASE_URL]).get("cookies", [])
+            for c in cookies:
+                name = c.get("name", "")
+                if name and name not in CF_COOKIE_NAMES:
+                    page.run_cdp(
+                        "Network.deleteCookies",
+                        name=name,
+                        domain=c.get("domain", ""),
+                        path=c.get("path", "/"),
+                    )
+        except Exception:
+            try:
+                page.run_cdp("Network.clearBrowserCookies")
+            except Exception:
+                pass
+
     try:
         page.run_cdp(
             "Storage.clearDataForOrigin",
             origin=BASE_URL,
-            storageTypes="all",
+            storageTypes="local_storage,session_storage,indexeddb,websql,cache_storage",
         )
     except Exception:
         pass
-    if navigate_blank:
-        try:
-            page.run_cdp("Page.navigate", url="about:blank")
-        except Exception:
-            close_browser()
 
 
 def get_warm_browser():
@@ -183,8 +202,18 @@ def _warmup_worker():
     if browser_lock.acquire(blocking=False):
         try:
             t0 = time.monotonic()
-            get_warm_browser()
-            log(f"Warm Chromium ready in {time.monotonic() - t0:.2f}s")
+            page = get_warm_browser()
+            t_chrome = time.monotonic()
+            try:
+                page.get(LOGIN_URL, retry=1, timeout=20)
+                wait_portal(page, wait=12)
+                clear_olt_session(page)
+            except Exception:
+                pass
+            log(
+                f"Warm Chromium ready in {time.monotonic() - t0:.2f}s "
+                f"(launch={t_chrome - t0:.2f}s, cf_warm={time.monotonic() - t_chrome:.2f}s)"
+            )
         except Exception as err:
             log(f"Warm Chromium preload skipped ({type(err).__name__})")
         finally:
@@ -193,7 +222,7 @@ def _warmup_worker():
 
 def _idle_reaper():
     while True:
-        time.sleep(60)
+        time.sleep(120)
         if _warm_page is None:
             continue
         if time.monotonic() - _last_used < BROWSER_IDLE_TTL:
@@ -220,7 +249,7 @@ app = FastAPI(lifespan=lifespan)
 
 
 # ============================================================
-# PORTAL STATUS & LOGIN
+# PORTAL STATUS & FAST LOGIN
 # ============================================================
 def wait_portal(page, wait: float = CLOUDFLARE_WAIT):
     deadline = time.monotonic() + wait
@@ -238,8 +267,42 @@ def wait_portal(page, wait: float = CLOUDFLARE_WAIT):
         if time.monotonic() >= deadline:
             raise CloudflareBlockError("CLOUDFLARE_BLOCK:Interactive verification required")
 
-        time.sleep(0.15)
+        time.sleep(0.08)
 
+
+SUBMIT_LOGIN_JS = r"""
+const [username, password] = arguments;
+if (document.querySelector('#signOffForm, #studdetForm, #attendanceForm')) {
+  return 'already_signed_in';
+}
+const user = document.querySelector('#UserName');
+const pwd = document.querySelector('#Password');
+const btn = (
+  document.querySelector('button[formaction*="handler=Login"], input[type="submit"][formaction*="handler=Login"]') ||
+  [...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === 'Login') ||
+  document.querySelector('input[type="submit"][value="Login"]')
+);
+if (!user || !pwd || !btn) return 'missing';
+
+const form = btn.form;
+if (!form) return 'bad_form';
+const target = new URL(btn.getAttribute('formaction') || form.action, document.baseURI);
+const method = (btn.getAttribute('formmethod') || form.method || '').toLowerCase();
+if (target.origin !== location.origin || target.pathname.toLowerCase() !== '/default' || method !== 'post') {
+  return 'bad_form';
+}
+
+const setVal = (el, val) => {
+  el.focus();
+  el.value = val;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+};
+setVal(user, username);
+setVal(pwd, password);
+btn.click();
+return 'submitted';
+"""
 
 LOGIN_STATUS_JS = r"""
 if (location.protocol !== 'https:' || location.hostname !== 'olt.iimtrichy.ac.in') {
@@ -273,66 +336,51 @@ return 'waiting';
 """
 
 
-def login(page, username: str, password: str):
+def login(page, username: str, password: str) -> tuple[float, float]:
+    t0 = time.monotonic()
     page.get(LOGIN_URL, retry=1, timeout=20)
     wait_portal(page)
 
-    if page.run_js(
-        "return Boolean(document.querySelector('#signOffForm, #studdetForm, #attendanceForm'));",
-        timeout=4,
-    ):
-        return
+    # Wait briefly for #UserName if eager load returned before DOM settled
+    submit_state = "missing"
+    wait_form_deadline = time.monotonic() + 10
+    while time.monotonic() < wait_form_deadline:
+        try:
+            submit_state = page.run_js(SUBMIT_LOGIN_JS, username, password, timeout=4)
+        except (ContextLostError, TimeoutError):
+            time.sleep(0.08)
+            continue
 
-    user = page.ele("#UserName", timeout=12)
-    pwd = page.ele("#Password", timeout=6)
-    btn = (
-        page.ele(
-            'css:button[formaction*="handler=Login"], '
-            'input[type="submit"][formaction*="handler=Login"]',
-            timeout=1.5,
-        )
-        or page.ele("xpath://button[normalize-space(.)='Login']", timeout=1.5)
-        or page.ele('css:input[type="submit"][value="Login"]', timeout=1.5)
-    )
+        if submit_state == "already_signed_in":
+            # Safety guard: never reuse an unexpected existing OLT session
+            clear_olt_session(page, clear_all_cookies=True)
+            page.get(LOGIN_URL, retry=1, timeout=20)
+            wait_portal(page)
+            continue
+        if submit_state != "missing":
+            break
+        time.sleep(0.06)
 
-    if not (user and pwd and btn):
+    if submit_state == "bad_form":
+        raise RuntimeError("Unexpected OLT login form destination")
+    if submit_state != "submitted":
         wait_portal(page, wait=3)
         raise RuntimeError("OLT login form elements not found")
 
-    valid_form = btn.run_js("""
-        const form = this.form;
-        if (!form) return false;
-        const target = new URL(
-            this.getAttribute('formaction') || form.action,
-            document.baseURI
-        );
-        const method = (
-            this.getAttribute('formmethod') || form.method
-        ).toLowerCase();
-        return (
-            target.origin === location.origin &&
-            target.pathname.toLowerCase() === '/default' &&
-            method === 'post'
-        );
-    """)
-    if not valid_form:
-        raise RuntimeError("Unexpected OLT login form destination")
+    t_get = time.monotonic() - t0
+    t_post_start = time.monotonic()
 
-    user.input(username, clear=True)
-    pwd.input(password, clear=True)
-    btn.click()
-
-    time.sleep(0.2)
+    time.sleep(0.12)
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         try:
             state = page.run_js(LOGIN_STATUS_JS, timeout=4)
         except (ContextLostError, TimeoutError):
-            time.sleep(0.1)
+            time.sleep(0.08)
             continue
 
         if state == "signed_in":
-            return
+            return t_get, time.monotonic() - t_post_start
         if state == "invalid":
             raise ValueError("INVALID_CREDS")
         if state == "bad_url":
@@ -341,7 +389,7 @@ def login(page, username: str, password: str):
             wait_portal(page, wait=CLOUDFLARE_WAIT)
             continue
 
-        time.sleep(0.1)
+        time.sleep(0.07)
 
     raise PortalTimeoutError("OLT login timed out")
 
@@ -367,7 +415,7 @@ const installRecorder = () => {
   window.__oltHooked = true;
 
   const save = entry => {
-    const step = window.__oltStep;
+    const step = window.__oltStep || sessionStorage.getItem('__oltStep');
     if (step !== 'Subject' && step !== 'Section') return;
     try {
       const list = JSON.parse(sessionStorage.getItem('__oltRec') || '[]');
@@ -410,9 +458,7 @@ const installRecorder = () => {
       const url = typeof input === 'string' ? input : (input?.url || '');
       const method = (init.method || input?.method || 'GET').toUpperCase();
       const headers = {};
-      if (init.headers) {
-        new Headers(init.headers).forEach((v, k) => { headers[k] = v; });
-      }
+      if (init.headers) new Headers(init.headers).forEach((v, k) => { headers[k] = v; });
       let body = '';
       if (typeof init.body === 'string') body = init.body;
       else if (init.body instanceof URLSearchParams) body = init.body.toString();
@@ -517,6 +563,7 @@ for (const [label, f, wanted] of steps) {
   if (recordTraffic) {
     installRecorder();
     window.__oltStep = label;
+    try { sessionStorage.setItem('__oltStep', label); } catch {}
   }
   window.__oldGrid = grid ? [grid, grid.innerHTML] : null;
   window.__changedAt = Date.now();
@@ -531,7 +578,7 @@ if (!grid || grid.rows.length < 2) {
   if (/no\s+(records|data|attendance)|not\s+found/.test(body)) {
     return { notStarted: true };
   }
-  if (window.__changedAt && Date.now() - window.__changedAt > 4000) {
+  if (window.__changedAt && Date.now() - window.__changedAt > 3500) {
     return { notStarted: true };
   }
   return { wait: true };
@@ -568,285 +615,293 @@ return {
 
 
 # ============================================================
-# JS: PROBE-FIRST PARALLEL REPLAY USING CAPTURED OLT REQUESTS
+# JS: PROBE-FIRST PARALLEL REPLAY VIA CDP Runtime.evaluate
 # ============================================================
-PARALLEL_REPLAY_JS = r"""
-const [subjects, section, roll, firstSubjVal, firstSecVal] = arguments;
-window.__oltDone = false;
-window.__oltOut = {};
-window.__oltDiag = [];
+PARALLEL_REPLAY_FN = r"""async ({ subjects, section, roll, firstSubjVal, firstSecVal }) => {
+  const out = {};
+  const diag = [];
+  try {
+    const norm = v => String(v || '').replace(/\s+/g, ' ').trim();
+    const clean = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const loose = v => clean(v).replace(/s/g, '');
+    const namesMatch = (a, b) => {
+      const ca = clean(a), cb = clean(b);
+      if (!ca || !cb) return false;
+      if (ca === cb) return true;
+      const la = loose(a), lb = loose(b);
+      return la === lb || (la && lb && (la.includes(lb) || lb.includes(la)));
+    };
 
-(async () => {
-  const norm = v => String(v || '').replace(/\s+/g, ' ').trim();
-  const clean = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-  const loose = v => clean(v).replace(/s/g, '');
-  const namesMatch = (a, b) => {
-    const ca = clean(a), cb = clean(b);
-    if (!ca || !cb) return false;
-    if (ca === cb) return true;
-    const la = loose(a), lb = loose(b);
-    return la === lb || (la && lb && (la.includes(lb) || lb.includes(la)));
-  };
+    const findOpt = (sel, wanted) => {
+      const opts = [...(sel?.options || [])].filter(o => o.value !== '' && !o.disabled);
+      const wLower = norm(wanted).toLowerCase();
+      return (
+        opts.find(o => norm(o.text).toLowerCase() === wLower) ||
+        opts.find(o => clean(o.text) === clean(wanted) || clean(o.value) === clean(wanted)) ||
+        opts.find(o => loose(o.text) === loose(wanted) || loose(o.value) === loose(wanted)) ||
+        opts.find(o => namesMatch(o.text, wanted))
+      );
+    };
 
-  const findOpt = (sel, wanted) => {
-    const opts = [...(sel?.options || [])].filter(o => o.value !== '' && !o.disabled);
-    const wLower = norm(wanted).toLowerCase();
-    return (
-      opts.find(o => norm(o.text).toLowerCase() === wLower) ||
-      opts.find(o => clean(o.text) === clean(wanted) || clean(o.value) === clean(wanted)) ||
-      opts.find(o => loose(o.text) === loose(wanted) || loose(o.value) === loose(wanted)) ||
-      opts.find(o => namesMatch(o.text, wanted))
-    );
-  };
+    const selectedText = sel => {
+      if (!sel) return '';
+      const opt = sel.selectedOptions?.[0] || [...sel.options].find(o => o.hasAttribute('selected'));
+      return norm(opt?.text);
+    };
 
-  const selectedText = sel => {
-    if (!sel) return '';
-    const opt = sel.selectedOptions?.[0] || [...sel.options].find(o => o.hasAttribute('selected'));
-    return norm(opt?.text);
-  };
+    const cellParts = cell => {
+      const clone = cell.cloneNode(true);
+      clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+      return (clone.textContent || '').split(/\r?\n/).map(s => norm(s)).filter(Boolean);
+    };
 
-  const cellParts = cell => {
-    const clone = cell.cloneNode(true);
-    clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
-    return (clone.textContent || '')
-      .split(/\r?\n/)
-      .map(s => norm(s))
-      .filter(Boolean);
-  };
+    const extractHtml = (text, wantedSubj) => {
+      if (!text || !/GridViewAttendanceMerged/i.test(text)) return null;
+      const doc = new DOMParser().parseFromString(text, 'text/html');
+      const grid = doc.querySelector('table[id$="GridViewAttendanceMerged"]');
+      if (!grid || grid.rows.length < 2) return null;
 
-  const extractHtml = (text, wantedSubj) => {
-    if (!text || !/GridViewAttendanceMerged/i.test(text)) return null;
-    const doc = new DOMParser().parseFromString(text, 'text/html');
-    const grid = doc.querySelector('table[id$="GridViewAttendanceMerged"]');
-    if (!grid || grid.rows.length < 2) return null;
+      const subjSel = doc.querySelector('select[name="Selector.Subject"]');
+      const secSel = doc.querySelector('select[name="Selector.Section"]');
+      const subj = subjSel ? selectedText(subjSel) : wantedSubj;
+      const sec = secSel ? selectedText(secSel) : section;
+      if (subjSel && subj && !namesMatch(subj, wantedSubj)) return null;
+      if (secSel && sec && !namesMatch(sec, section)) return null;
 
-    const subjSel = doc.querySelector('select[name="Selector.Subject"]');
-    const secSel = doc.querySelector('select[name="Selector.Section"]');
-    const subj = subjSel ? selectedText(subjSel) : wantedSubj;
-    const sec = secSel ? selectedText(secSel) : section;
-    if (subjSel && subj && !namesMatch(subj, wantedSubj)) return null;
-    if (secSel && sec && !namesMatch(sec, section)) return null;
+      const rawRows = [...grid.rows];
+      const rows = rawRows.map(r => [...r.cells].map(c => norm(c.textContent)));
+      const rowIdx = rows.findIndex(r => r[0] === roll);
+      if (rowIdx === -1) return null;
+      const row = rows[rowIdx];
 
-    const rawRows = [...grid.rows];
-    const rows = rawRows.map(r => [...r.cells].map(c => norm(c.textContent)));
-    const rowIdx = rows.findIndex(r => r[0] === roll);
-    if (rowIdx === -1) return null;
-    const row = rows[rowIdx];
+      const hdrIdx = rows.findIndex(r => r.length === row.length && /roll/i.test(r[0]));
+      if (hdrIdx === -1) return null;
+      const headers = rows[hdrIdx];
+      if (!/attended/i.test(headers[headers.length - 2]) || !/total/i.test(headers[headers.length - 1])) {
+        return null;
+      }
 
-    const hdrIdx = rows.findIndex(r => r.length === row.length && /roll/i.test(r[0]));
-    if (hdrIdx === -1) return null;
-    const headers = rows[hdrIdx];
-    if (!/attended/i.test(headers[headers.length - 2]) || !/total/i.test(headers[headers.length - 1])) {
-      return null;
-    }
+      const headerParts = [...rawRows[hdrIdx].cells].map(cellParts);
+      return { headers, headerParts, row, subject: subj || wantedSubj, section: sec || section };
+    };
 
-    const headerParts = [...rawRows[hdrIdx].cells].map(cellParts);
-    return { headers, headerParts, row, subject: subj || wantedSubj, section: sec || section };
-  };
+    const extractTokens = (text) => {
+      const tokens = {};
+      if (!text) return tokens;
+      const doc = new DOMParser().parseFromString(text, 'text/html');
+      for (const name of ['__RequestVerificationToken', '__VIEWSTATE', '__VIEWSTATEGENERATOR', '__EVENTVALIDATION']) {
+        const inp = doc.querySelector(`input[name="${name}"]`);
+        if (inp?.value) tokens[name] = inp.value;
+      }
+      const deltaRe = /(?:^|\|)hiddenField\|([^|]*)\|([^|]*)/g;
+      let m;
+      while ((m = deltaRe.exec(text)) !== null) tokens[m[1]] = m[2];
+      return tokens;
+    };
 
-  const extractTokens = (text) => {
-    const tokens = {};
-    if (!text) return tokens;
-    const doc = new DOMParser().parseFromString(text, 'text/html');
-    for (const name of ['__RequestVerificationToken', '__VIEWSTATE', '__VIEWSTATEGENERATOR', '__EVENTVALIDATION']) {
-      const inp = doc.querySelector(`input[name="${name}"]`);
-      if (inp?.value) tokens[name] = inp.value;
-    }
-    const deltaRe = /(?:^|\|)hiddenField\|([^|]*)\|([^|]*)/g;
-    let m;
-    while ((m = deltaRe.exec(text)) !== null) {
-      tokens[m[1]] = m[2];
-    }
-    return tokens;
-  };
+    const findSectionFromResp = (text) => {
+      if (!text) return null;
+      const trimmed = text.trim();
+      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          const arr = Array.isArray(parsed) ? parsed : (parsed.sections || parsed.data || parsed.items || []);
+          for (const item of arr) {
+            if (typeof item === 'string' && namesMatch(item, section)) return item;
+            if (item && typeof item === 'object') {
+              const label = item.text ?? item.Text ?? item.name ?? item.Name ?? item.label ?? item.value ?? item.Value;
+              const val = item.value ?? item.Value ?? item.id ?? item.Id ?? label;
+              if (namesMatch(label, section) || namesMatch(val, section)) return String(val);
+            }
+          }
+        } catch {}
+      }
+      const doc = new DOMParser().parseFromString(text, 'text/html');
+      const secOpt = findOpt(doc.querySelector('select[name="Selector.Section"]'), section);
+      return secOpt ? secOpt.value : null;
+    };
 
-  const findSectionFromResp = (text) => {
-    if (!text) return null;
-    const trimmed = text.trim();
-    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    const safeHeaders = (hdrs, isPost) => {
+      const res = {};
+      const allow = new Set(['content-type', 'x-requested-with', 'x-microsoftajax', 'requestverificationtoken', 'accept']);
+      for (const [k, v] of Object.entries(hdrs || {})) {
+        if (allow.has(k.toLowerCase())) res[k] = v;
+      }
+      if (isPost && !Object.keys(res).some(k => k.toLowerCase() === 'content-type')) {
+        res['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+      }
+      return res;
+    };
+
+    const sendRec = async (rec, newSubjVal, newSecVal, extraTokens = {}) => {
+      const url = new URL(rec.url || location.href, location.href);
+      const method = (rec.method || 'GET').toUpperCase();
+      const isPost = method !== 'GET' && method !== 'HEAD';
+
+      const rewriteParams = (params) => {
+        if (newSubjVal != null) {
+          if (params.has('Selector.Subject')) params.set('Selector.Subject', newSubjVal);
+          else {
+            for (const [k, v] of [...params.entries()]) {
+              if (firstSubjVal && v === firstSubjVal) params.set(k, newSubjVal);
+            }
+          }
+        }
+        if (newSecVal != null) {
+          if (params.has('Selector.Section')) params.set('Selector.Section', newSecVal);
+          else {
+            for (const [k, v] of [...params.entries()]) {
+              if (firstSecVal && v === firstSecVal) params.set(k, newSecVal);
+            }
+          }
+        }
+        for (const [k, v] of Object.entries(extraTokens)) {
+          if (v && params.has(k)) params.set(k, v);
+        }
+      };
+
+      rewriteParams(url.searchParams);
+
+      let bodyStr;
+      if (isPost) {
+        const ct = Object.entries(rec.headers || {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || '';
+        if (ct.includes('application/json') && rec.body) {
+          try {
+            const obj = JSON.parse(rec.body);
+            for (const k of Object.keys(obj)) {
+              if (newSubjVal != null && (k === 'Selector.Subject' || obj[k] === firstSubjVal)) obj[k] = newSubjVal;
+              if (newSecVal != null && (k === 'Selector.Section' || obj[k] === firstSecVal)) obj[k] = newSecVal;
+            }
+            bodyStr = JSON.stringify(obj);
+          } catch { bodyStr = rec.body; }
+        } else {
+          const params = new URLSearchParams(rec.body || '');
+          rewriteParams(params);
+          bodyStr = params.toString();
+        }
+      }
+
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 7000);
       try {
-        const parsed = JSON.parse(trimmed);
-        const arr = Array.isArray(parsed) ? parsed : (parsed.sections || parsed.data || parsed.items || []);
-        for (const item of arr) {
-          if (typeof item === 'string' && namesMatch(item, section)) return item;
-          if (item && typeof item === 'object') {
-            const label = item.text ?? item.Text ?? item.name ?? item.Name ?? item.label ?? item.value ?? item.Value;
-            const val = item.value ?? item.Value ?? item.id ?? item.Id ?? label;
-            if (namesMatch(label, section) || namesMatch(val, section)) return String(val);
-          }
-        }
-      } catch {}
-    }
-    const doc = new DOMParser().parseFromString(text, 'text/html');
-    const secSel = doc.querySelector('select[name="Selector.Section"]');
-    const secOpt = findOpt(secSel, section);
-    return secOpt ? secOpt.value : null;
-  };
-
-  const safeHeaders = (hdrs, isPost) => {
-    const out = {};
-    const allow = new Set(['content-type', 'x-requested-with', 'x-microsoftajax', 'requestverificationtoken', 'accept']);
-    for (const [k, v] of Object.entries(hdrs || {})) {
-      if (allow.has(k.toLowerCase())) out[k] = v;
-    }
-    if (isPost && !Object.keys(out).some(k => k.toLowerCase() === 'content-type')) {
-      out['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
-    }
-    return out;
-  };
-
-  const sendRec = async (rec, newSubjVal, newSecVal, extraTokens = {}) => {
-    const url = new URL(rec.url || location.href, location.href);
-    const method = (rec.method || 'GET').toUpperCase();
-    const isPost = method !== 'GET' && method !== 'HEAD';
-
-    const rewriteParams = (params) => {
-      if (newSubjVal != null) {
-        if (params.has('Selector.Subject')) params.set('Selector.Subject', newSubjVal);
-        else {
-          for (const [k, v] of [...params.entries()]) {
-            if (firstSubjVal && v === firstSubjVal) params.set(k, newSubjVal);
-          }
-        }
-      }
-      if (newSecVal != null) {
-        if (params.has('Selector.Section')) params.set('Selector.Section', newSecVal);
-        else {
-          for (const [k, v] of [...params.entries()]) {
-            if (firstSecVal && v === firstSecVal) params.set(k, newSecVal);
-          }
-        }
-      }
-      for (const [k, v] of Object.entries(extraTokens)) {
-        if (v && params.has(k)) params.set(k, v);
+        const res = await fetch(url.href, {
+          method,
+          credentials: 'same-origin',
+          signal: ac.signal,
+          headers: safeHeaders(rec.headers, isPost),
+          body: isPost ? bodyStr : undefined,
+        });
+        const text = res.ok ? await res.text() : '';
+        return { status: res.status, ok: res.ok, text };
+      } finally {
+        clearTimeout(timer);
       }
     };
 
-    rewriteParams(url.searchParams);
+    let recs = [];
+    try { recs = JSON.parse(sessionStorage.getItem('__oltRec') || '[]'); } catch {}
 
-    let bodyStr;
-    if (isPost) {
-      const ct = Object.entries(rec.headers || {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || '';
-      if (ct.includes('application/json') && rec.body) {
-        try {
-          const obj = JSON.parse(rec.body);
-          for (const k of Object.keys(obj)) {
-            if (newSubjVal != null && (k === 'Selector.Subject' || obj[k] === firstSubjVal)) obj[k] = newSubjVal;
-            if (newSecVal != null && (k === 'Selector.Section' || obj[k] === firstSecVal)) obj[k] = newSecVal;
-          }
-          bodyStr = JSON.stringify(obj);
-        } catch { bodyStr = rec.body; }
-      } else {
-        const params = new URLSearchParams(rec.body || '');
-        rewriteParams(params);
-        bodyStr = params.toString();
-      }
+    const baseForm = document.querySelector('#attendanceForm');
+    const subjSel = baseForm?.querySelector('select[name="Selector.Subject"]');
+    if (!subjSel) {
+      diag.push('no_subj_sel');
+      return { out, diag };
     }
 
-    const res = await fetch(url.href, {
-      method,
-      credentials: 'same-origin',
-      signal: AbortSignal.timeout(7000),
-      headers: safeHeaders(rec.headers, isPost),
-      body: isPost ? bodyStr : undefined,
-    });
-    const text = res.ok ? await res.text() : '';
-    return { status: res.status, ok: res.ok, text };
-  };
+    let recSec = [...recs].reverse().find(r => r.step === 'Section');
+    const recSubj = [...recs].reverse().find(r => r.step === 'Subject');
 
-  let recs = [];
-  try { recs = JSON.parse(sessionStorage.getItem('__oltRec') || '[]'); } catch {}
+    // If URL query already encodes the filters (GET navigation), synthesize a GET rec
+    if (!recSec && location.search && (location.search.includes('Subject') || location.search.includes(firstSubjVal))) {
+      recSec = { kind: 'url', method: 'GET', url: location.href, headers: {}, body: '' };
+    }
 
-  const recSec = [...recs].reverse().find(r => r.step === 'Section');
-  const recSubj = [...recs].reverse().find(r => r.step === 'Subject');
+    if (!recSec && !recSubj) {
+      const subAttr = (subjSel.getAttribute('onchange') || '').slice(0, 40);
+      const secAttr = (baseForm.querySelector('select[name="Selector.Section"]')?.getAttribute('onchange') || '').slice(0, 40);
+      diag.push(`no_rec(sub=${subAttr};sec=${secAttr})`);
+      return { out, diag };
+    }
 
-  if (!recSec && !recSubj) {
-    window.__oltDiag.push('no_rec');
-    window.__oltDone = true;
-    return;
-  }
+    const describeRec = (tag, r) => {
+      if (!r) return '';
+      const u = new URL(r.url || location.href, location.href);
+      const qKeys = [...new Set([...u.searchParams.keys()])].join('+');
+      return `${tag}:${r.kind}:${r.method}:${u.pathname}${qKeys ? '?' + qKeys : ''}`;
+    };
 
-  const describeRec = (tag, r) => {
-    if (!r) return '';
-    const u = new URL(r.url || location.href, location.href);
-    const qKeys = [...new Set([...u.searchParams.keys()])].join('+');
-    return `${tag}:${r.kind}:${r.method}:${u.pathname}${qKeys ? '?' + qKeys : ''}`;
-  };
-  window.__oltDiag.push([describeRec('sub', recSubj), describeRec('sec', recSec)].filter(Boolean).join('|'));
+    const liveTokens = extractTokens(document.documentElement.innerHTML);
 
-  const baseForm = document.querySelector('#attendanceForm');
-  const subjSel = baseForm?.querySelector('select[name="Selector.Subject"]');
-  if (!subjSel) {
-    window.__oltDiag.push('no_subj_sel');
-    window.__oltDone = true;
-    return;
-  }
-
-  const liveTokens = extractTokens(document.documentElement.innerHTML);
-
-  const fetchOne = async (wantedSubj) => {
-    try {
-      const opt = findOpt(subjSel, wantedSubj);
-      if (!opt) return { notStarted: true };
-
-      if (recSec) {
-        const r1 = await sendRec(recSec, opt.value, firstSecVal, liveTokens);
-        if (r1.ok) {
-          const hit = extractHtml(r1.text, wantedSubj);
-          if (hit) return hit;
-        } else {
-          window.__oltDiag.push(`sec_http_${r1.status}`);
-        }
-      }
-
-      if (recSubj) {
-        const rSub = await sendRec(recSubj, opt.value, null, liveTokens);
-        if (!rSub.ok) {
-          window.__oltDiag.push(`sub_http_${rSub.status}`);
-          return null;
-        }
-        const direct = extractHtml(rSub.text, wantedSubj);
-        if (direct) return direct;
+    const fetchOne = async (wantedSubj) => {
+      try {
+        const opt = findOpt(subjSel, wantedSubj);
+        if (!opt) return { notStarted: true };
 
         if (recSec) {
-          const nextTokens = { ...liveTokens, ...extractTokens(rSub.text) };
-          const nextSecVal = findSectionFromResp(rSub.text) || firstSecVal;
-          const rSec = await sendRec(recSec, opt.value, nextSecVal, nextTokens);
-          if (!rSec.ok) {
-            window.__oltDiag.push(`sec2_http_${rSec.status}`);
+          const r1 = await sendRec(recSec, opt.value, firstSecVal, liveTokens);
+          if (r1.ok) {
+            const hit = extractHtml(r1.text, wantedSubj);
+            if (hit) return hit;
+          } else {
+            diag.push(`sec_http_${r1.status}`);
+          }
+        }
+
+        if (recSubj) {
+          const rSub = await sendRec(recSubj, opt.value, null, liveTokens);
+          if (!rSub.ok) {
+            diag.push(`sub_http_${rSub.status}`);
             return null;
           }
-          const hit2 = extractHtml(rSec.text, wantedSubj);
-          if (hit2) return hit2;
-          window.__oltDiag.push('no_grid');
-        }
-      }
-      return null;
-    } catch (e) {
-      window.__oltDiag.push(e?.name || 'err');
-      return null;
-    }
-  };
+          const direct = extractHtml(rSub.text, wantedSubj);
+          if (direct) return direct;
 
-  const [probeSubj, ...rest] = subjects;
-  if (probeSubj) {
-    const probeRes = await fetchOne(probeSubj);
-    if (probeRes) {
-      window.__oltOut[probeSubj] = probeRes;
-      if (rest.length) {
-        const batch = await Promise.all(rest.map(async s => [s, await fetchOne(s)]));
-        for (const [s, data] of batch) {
-          if (data) window.__oltOut[s] = data;
+          if (recSec) {
+            const nextTokens = { ...liveTokens, ...extractTokens(rSub.text) };
+            const nextSecVal = findSectionFromResp(rSub.text) || firstSecVal;
+            const rSec = await sendRec(recSec, opt.value, nextSecVal, nextTokens);
+            if (!rSec.ok) {
+              diag.push(`sec2_http_${rSec.status}`);
+              return null;
+            }
+            const hit2 = extractHtml(rSec.text, wantedSubj);
+            if (hit2) return hit2;
+            diag.push('no_grid');
+          }
         }
+        return null;
+      } catch (e) {
+        diag.push(e?.name || 'err');
+        return null;
       }
-    } else {
-      window.__oltDiag.push('probe_miss');
+    };
+
+    const [probeSubj, ...rest] = subjects;
+    if (probeSubj) {
+      const probeRes = await fetchOne(probeSubj);
+      if (probeRes) {
+        out[probeSubj] = probeRes;
+        if (rest.length) {
+          const queue = [...rest];
+          const worker = async () => {
+            while (queue.length) {
+              const s = queue.shift();
+              const data = await fetchOne(s);
+              if (data) out[s] = data;
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(4, rest.length) }, worker));
+        }
+      } else {
+        diag.unshift([describeRec('sub', recSubj), describeRec('sec', recSec)].filter(Boolean).join('|'));
+        diag.push('probe_miss');
+      }
     }
+  } catch (e) {
+    diag.push(`js_${e?.name || 'err'}:${String(e?.message || '').slice(0, 60)}`);
   }
-
-  window.__oltDone = true;
-})();
-"""
+  return { out, diag };
+}"""
 
 
 def run_step(
@@ -867,7 +922,7 @@ def run_step(
                 timeout=4,
             )
         except (ContextLostError, TimeoutError):
-            time.sleep(0.08)
+            time.sleep(0.06)
             continue
 
         if isinstance(res, dict):
@@ -878,9 +933,9 @@ def run_step(
                 continue
             if res.get("notStarted") or "row" in res:
                 return res
-            time.sleep(0.1 if res.get("changed") else 0.05)
+            time.sleep(0.08 if res.get("changed") else 0.04)
         else:
-            time.sleep(0.06)
+            time.sleep(0.05)
 
     return {"notStarted": True}
 
@@ -896,28 +951,33 @@ def fetch_parallel(
     if not subjects:
         return {}, []
     try:
-        page.run_js(
-            PARALLEL_REPLAY_JS,
-            subjects,
-            section,
-            username,
-            first_subj_val,
-            first_sec_val,
-            timeout=5,
+        payload = json.dumps({
+            "subjects": subjects,
+            "section": section,
+            "roll": username,
+            "firstSubjVal": first_subj_val,
+            "firstSecVal": first_sec_val,
+        })
+        res = page.run_cdp(
+            "Runtime.evaluate",
+            expression=f"({PARALLEL_REPLAY_FN})({payload})",
+            awaitPromise=True,
+            returnByValue=True,
+            _timeout=18,
         )
-        deadline = time.monotonic() + 14
-        while time.monotonic() < deadline:
-            try:
-                if page.run_js("return window.__oltDone === true;", timeout=3):
-                    out = page.run_js("return window.__oltOut || {};", timeout=4) or {}
-                    diag = page.run_js("return window.__oltDiag || [];", timeout=4) or []
-                    return out, diag
-            except (ContextLostError, TimeoutError):
-                pass
-            time.sleep(0.05)
-    except Exception:
-        pass
-    return {}, ["timeout"]
+        if res.get("exceptionDetails"):
+            desc = (
+                res["exceptionDetails"].get("exception", {}).get("description")
+                or res["exceptionDetails"].get("text")
+                or "eval_err"
+            )
+            return {}, [f"cdp_js:{str(desc).splitlines()[0][:80]}"]
+        val = res.get("result", {}).get("value")
+        if isinstance(val, dict):
+            return val.get("out") or {}, val.get("diag") or []
+        return {}, ["bad_eval_val"]
+    except Exception as err:
+        return {}, [f"py_{type(err).__name__}:{str(err)[:60]}"]
 
 
 # ============================================================
@@ -991,12 +1051,12 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
     t0 = time.monotonic()
     state["stage"] = "browser"
     page = get_warm_browser()
-    reset_session(page, navigate_blank=False)
+    clear_olt_session(page)
     t_browser = time.monotonic()
 
     try:
         state["stage"] = "login"
-        login(page, username, password)
+        t_login_get, t_login_post = login(page, username, password)
         del password
         t_login = time.monotonic()
 
@@ -1004,7 +1064,7 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
         page.get(ATTENDANCE_URL, retry=1, timeout=20)
         wait_portal(page)
         try:
-            page.run_js("sessionStorage.removeItem('__oltRec');", timeout=3)
+            page.run_js("sessionStorage.removeItem('__oltRec'); sessionStorage.removeItem('__oltStep');", timeout=3)
         except Exception:
             pass
         t_nav = time.monotonic()
@@ -1055,7 +1115,8 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
         diag_note = f", diag={';'.join(dict.fromkeys(diag))}" if diag else ""
         log(
             f"Fetch SUCCESS in {t_done - t0:.2f}s "
-            f"(browser={t_browser - t0:.2f}s, login={t_login - t_browser:.2f}s, "
+            f"(browser={t_browser - t0:.2f}s, "
+            f"login={t_login - t_browser:.2f}s[get={t_login_get:.2f},post={t_login_post:.2f}], "
             f"nav={t_nav - t_login:.2f}s, seed={t_seed - t_nav:.2f}s, "
             f"parallel={t_parallel - t_seed:.2f}s, fallback={t_done - t_parallel:.2f}s, "
             f"fast={fast_count}/{len(remaining)}, term={resolved_term}{diag_note})"
@@ -1072,7 +1133,7 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
         raise
     finally:
         if _warm_page is not None:
-            reset_session(_warm_page, navigate_blank=True)
+            clear_olt_session(_warm_page)
 
 
 # ============================================================
@@ -1091,7 +1152,7 @@ def olt_fetch(payload: FetchRequest, x_relay_secret: str = Header(default="")):
 
     username = payload.username.strip()
 
-    if not browser_lock.acquire(timeout=15):
+    if not browser_lock.acquire(timeout=20):
         return JSONResponse(
             status_code=429,
             content={
