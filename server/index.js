@@ -2,6 +2,7 @@ require("dotenv").config();
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
+const { createOltRelay } = require('./oltRelay');
 const ExcelJS = require('exceljs');
 const mongoose = require('mongoose');
 const { OAuth2Client } = require('google-auth-library');
@@ -91,7 +92,7 @@ app.get('/health/ready', async (req, res) => {
     try {
         if (mongoose.connection.readyState !== 1) throw new Error('Disconnected');
         const route = await routingStore().findOne(routeKey);
-        res.json({ ready: true, active: route?.active ?? 'primary' });
+        res.json({ ready: true, active: route?.active ?? 'primary', oltRelay: oltRelay.active });
     } catch {
         res.status(503).json({ ready: false });
     }
@@ -1705,8 +1706,10 @@ app.post('/api/admin/mhe-watch/run', mheAdminLimiter, async (req, res) => {
 });
 
 // ============================================================
-// OLT ATTENDANCE ENGINE (Via OLT Docker Relay)
+// OLT ATTENDANCE ENGINE (Via OLT Docker Relays)
 // ============================================================
+
+const oltRelay = createOltRelay({ routingStore });
 
 const TERMS = {
     "Term-I": [
@@ -1773,28 +1776,15 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
         if (typeof onProgress === 'function') onProgress(step, message, status, totalSteps);
     };
 
-    const relayUrl = (process.env.OLT_RELAY_URL || 'https://iimt-docker.onrender.com/api/olt-fetch').trim();
     report(1, 'Connecting to OLT portal…');
 
-    const res = await axios.post(
-        relayUrl,
-        { username, password, section, term: resolvedTerm },
-        {
-            timeout: 110000,
-            validateStatus: () => true,
-            headers: {
-                'Content-Type': 'application/json',
-                'x-relay-secret': (process.env.OLT_RELAY_SECRET || '').trim()
-            }
-        }
-    );
+    const res = await oltRelay.fetchAttendance({ username, password, section, term: resolvedTerm });
 
     const payload = (res.data && typeof res.data === 'object') ? res.data : {};
     if (res.status !== 200 || !payload.success) {
         console.error('[OLT Relay] Failed:', {
             status: res.status,
-            code: payload.code || null,
-            error: payload.error || String(res.data || '').substring(0, 300)
+            code: payload.code || null
         });
         const err = new Error(payload.error || `OLT relay failed (HTTP ${res.status})`);
         err.code = payload.code || (res.status === 400 ? 'INVALID_CREDS' : res.status === 429 ? 'SERVER_BUSY' : 'RELAY_ERROR');
@@ -1859,7 +1849,7 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
         if (error.code === 'SERVER_BUSY') {
             setAttendanceProgress(userId, 0, error.message, 'error', totalSteps);
             clearAttendanceProgressSoon(userId);
-            return res.status(429).json({ error: error.message });
+            return res.status(429).json({ error: error.message, source: 'olt-relay' });
         }
         if (error.code === 'INVALID_CREDS') {
             setAttendanceProgress(userId, 0, 'Invalid OLT credentials.', 'error', totalSteps);
@@ -1869,7 +1859,7 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
         if (error.code === 'CLOUDFLARE_BLOCK' || error.code === 'RELAY_ERROR' || error.code === 'OLT_TIMEOUT') {
             setAttendanceProgress(userId, 0, error.message, 'error', totalSteps);
             clearAttendanceProgressSoon(userId);
-            return res.status(502).json({ error: error.message });
+            return res.status(502).json({ error: error.message, source: 'olt-relay' });
         }
         if (error.code === 'ECONNABORTED' || error.code === 'ECONNRESET' || error.code === 'ETIMEDOUT') {
             const msg = error.code === 'ECONNRESET'
@@ -1878,7 +1868,7 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
             console.error('[OLT Relay] Network/Timeout error:', error.code, error.message);
             setAttendanceProgress(userId, 0, msg, 'error', totalSteps);
             clearAttendanceProgressSoon(userId);
-            return res.status(504).json({ error: msg });
+            return res.status(504).json({ error: msg, source: 'olt-relay' });
         }
         console.error("OLT Attendance Error:", error.message || error);
         setAttendanceProgress(userId, 0, 'Error connecting to OLT portal.', 'error', totalSteps);
@@ -2310,19 +2300,16 @@ app.get('/api/timetable/:section', authenticateUser, async (req, res) => {
 
 const PORT = process.env.PORT || 5000;
 const PING_URL_1 = process.env.RENDER_EXTERNAL_URL || process.env.PING_URL || `http://localhost:${PORT}`;
-const PING_URL_2 = `https://iimt-docker.onrender.com`;
 let pingCount = 0;
 
 const pingServer = async () => {
     try {
         if (!await isActiveBackend()) return;
-        let resp1 = await axios.get(PING_URL_1);
-        let resp2 = await axios.get(PING_URL_2);
+        const [resp1, relay] = await Promise.all([axios.get(PING_URL_1), oltRelay.ping()]);
         
         pingCount++;
         console.log(`[Self-Ping_URL BACKEND] Count: ${pingCount} | Status: ${resp1.data}`);
-        console.log("////////////////////////////////////////")
-        console.log(`[Self-Ping_URL DOCKER] Count: ${pingCount} | Status: ${resp2.data}`);
+        console.log(`[Self-Ping_URL DOCKER] Count: ${pingCount} | Active: ${relay}`);
         
     } catch (error) {
         console.error(`[Self-Ping Error]:`, error.message);
@@ -2336,6 +2323,11 @@ app.listen(PORT, () => {
 
     runBackgroundDaemon();
     startMheWatcher();
+    // Select the relay before the first attendance request, without delaying startup.
+    mongoose.connection.asPromise()
+        .then(isActiveBackend)
+        .then(active => active && oltRelay.ping())
+        .catch(error => console.warn('[OLT Relay] Startup check failed:', error.message));
     setInterval(pingServer, PING_INTERVAL_MS);
 });
 
