@@ -668,7 +668,7 @@ function App() {
       }
     } finally {
       setIsFetchingAttendance(false);
-      stopProgressPolling();
+    
     }
   };
 

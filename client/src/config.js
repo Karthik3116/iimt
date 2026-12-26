@@ -4,7 +4,12 @@ import { googleLogout } from '@react-oauth/google';
 export const SECTIONS = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
 export const GOOGLE_CLIENT_ID = '22723173918-29qq25jdlpd7kmoeuk8682p0if6vm4gb.apps.googleusercontent.com';
 
-export const API_BASE_URL = import.meta.env?.VITE_API_BASE_URL || process.env.REACT_APP_API_BASE_URL || 'http://localhost:5000';
+import { origins } from './origins.js';
+import { installRouting } from './routing.js';
+
+const configured = import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '');
+export const API_BASE_URL = configured || (import.meta.env.PROD ? origins.primary : 'http://localhost:5000');
+if (API_BASE_URL === origins.primary) installRouting(axios);
 
 export const SWIPE_THRESHOLD = 40;
 export const SWIPE_HINT_MAX_SHOWS = 3;

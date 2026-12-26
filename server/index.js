@@ -77,6 +77,25 @@ const strictLimiter = rateLimit({
 // --- 1. MONGODB CONNECTION & SCHEMAS ---
 const MONGO_URI = process.env.MONGO_URI;
 
+app.get('/health/ready', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        if (mongoose.connection.readyState !== 1) throw new Error('Disconnected');
+        await mongoose.connection.db.command({ ping: 1 });
+        res.json({ ready: true });
+    } catch {
+        res.status(503).json({ ready: false });
+    }
+});
+
+async function isActiveBackend() {
+    const role = process.env.BACKEND_ROLE;
+    if (!role) return true; // standalone development
+    await mongoose.connection.asPromise();
+    const route = await mongoose.connection.db.collection('backendRouting').findOne({ _id: 'active' });
+    return role === (route?.active ?? 'primary');
+}
+
 console.log("Trying to connect with the DB...");
 mongoose.connect(MONGO_URI)
     .then(() => console.log('Connected to MongoDB'))
@@ -1482,6 +1501,7 @@ async function executeMheWatcherRun(trigger = 'schedule', opts = {}) {
 const runMheWatcherDaemon = async () => {
     let nextDelay = MHE_WATCH_INTERVAL_MS;
     try {
+        if (!await isActiveBackend()) return;
         const outcome = await executeMheWatcherRun('schedule');
         if (outcome === 'busy') nextDelay = MHE_WATCH_BUSY_RETRY_MS;
         else if (outcome === 'failed') nextDelay = MHE_WATCH_RETRY_AFTER_FAIL_MS;
@@ -2182,6 +2202,7 @@ const updateCache = async () => {
 
 const runBackgroundDaemon = async () => {
     try {
+        if (!await isActiveBackend()) return;
         await updateCache();
     } catch (e) {
         console.error("Daemon error:", e.message);
@@ -2242,12 +2263,13 @@ app.get('/api/timetable/:section', authenticateUser, async (req, res) => {
 // ============================================================
 
 const PORT = process.env.PORT || 5000;
-const PING_URL_1 = process.env.PING_URL || `https://iimt-7iy6.onrender.com`;
+const PING_URL_1 = process.env.RENDER_EXTERNAL_URL || process.env.PING_URL || `http://localhost:${PORT}`;
 const PING_URL_2 = `https://iimt-docker.onrender.com`;
 let pingCount = 0;
 
 const pingServer = async () => {
     try {
+        if (!await isActiveBackend()) return;
         let resp1 = await axios.get(PING_URL_1);
         let resp2 = await axios.get(PING_URL_2);
         
