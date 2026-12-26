@@ -1,82 +1,22 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import axios from 'axios';
+import { API_BASE_URL } from './config';
+import NetworkPath from './NetworkPath';
 
-const getEnv = (viteKey, craKey, fallback) => {
+async function postAdmin(path, body) {
     try {
-        if (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env[viteKey]) {
-            return import.meta.env[viteKey];
-        }
-    } catch { /* ignore */ }
-    try {
-        if (typeof process !== 'undefined' && process.env && process.env[craKey]) {
-            return process.env[craKey];
-        }
-    } catch { /* ignore */ }
-    return fallback;
-};
-
-const BACKEND_CANDIDATES = [
-    getEnv('VITE_PRIMARY_API_URL', 'REACT_APP_PRIMARY_API_URL', 'https://iimt-7iy6.onrender.com'),
-    getEnv('VITE_SECONDARY_API_URL', 'REACT_APP_SECONDARY_API_URL', 'https://iimt-yfro.onrender.com')
-].map(u => String(u).replace(/\/+$/, ''));
-
-async function postWithFailover(path, body, preferredBaseRef) {
-    const order = preferredBaseRef.current
-        ? [preferredBaseRef.current, ...BACKEND_CANDIDATES.filter(u => u !== preferredBaseRef.current)]
-        : [...BACKEND_CANDIDATES];
-
-    let lastError = null;
-
-    for (const base of order) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 14000);
-        try {
-            const res = await fetch(`${base}${path}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
-                signal: controller.signal
-            });
-            clearTimeout(timer);
-
-            const text = await res.text();
-            if (/service has been suspended/i.test(text)) {
-                lastError = new Error(`${base} is suspended`);
-                continue;
-            }
-
-            let data = null;
-            try {
-                data = JSON.parse(text);
-            } catch {
-                lastError = new Error(`Invalid response from ${base} (HTTP ${res.status})`);
-                continue;
-            }
-
-            // Do not fail over on auth failures (wrong password)
-            if (res.status === 401 || res.status === 403) {
-                preferredBaseRef.current = base;
-                const err = new Error(data?.error || 'Unauthorized');
-                err.status = res.status;
-                throw err;
-            }
-
-            if (res.status >= 500) {
-                lastError = new Error(data?.error || `HTTP ${res.status} on ${base}`);
-                continue;
-            }
-
-            preferredBaseRef.current = base;
-            return { data, base, status: res.status };
-        } catch (err) {
-            clearTimeout(timer);
-            if (err.status === 401 || err.status === 403) throw err;
-            lastError = err.name === 'AbortError'
-                ? new Error(`Timed out connecting to ${base}`)
-                : err;
-        }
+        const response = await axios.post(API_BASE_URL + path, body, {
+            timeout: path === '/api/admin/routing-status' ? 10000 : path === '/api/admin/session' ? 12000 : 30000
+        });
+        if (!response.data || typeof response.data !== 'object') throw new Error('Unexpected API response.');
+        return { data: response.data, base: new URL(response.config.url).origin };
+    } catch (error) {
+        const status = error.response?.status;
+        const message = error.response?.data?.error ||
+            (status === 429 ? 'Too many requests. Please try again later.' :
+             status ? 'Admin request failed (HTTP ' + status + ').' : 'Could not reach the portal. Please try again.');
+        throw Object.assign(new Error(message), { status });
     }
-
-    throw lastError || new Error('All backend servers are unreachable.');
 }
 
 function getNodeState(role, activeRole, healthObj) {
@@ -166,7 +106,9 @@ const ADMIN_CSS = `
     --radius-sm: 9px;
     --shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
 
-    min-height: 100vh;
+    height: 100dvh;
+    overflow-y: auto;
+    overflow-x: hidden;
     background:
         radial-gradient(circle at 12% 0%, rgba(99, 102, 241, 0.14), transparent 36%),
         radial-gradient(circle at 88% 8%, rgba(16, 185, 129, 0.10), transparent 32%),
@@ -880,14 +822,17 @@ export default function Admin() {
     const [mheMessage, setMheMessage] = useState('');
     const [mheBusy, setMheBusy] = useState(false);
 
-    const preferredBaseRef = useRef(null);
+    const refreshingRoute = useRef(false);
+    const savedPassword = useRef(password);
+    const [dashboardError, setDashboardError] = useState('');
 
-    const fetchRouting = useCallback(async (pw) => {
-        if (!pw) return;
+    const fetchRouting = useCallback(async (pw, probe = false) => {
+        if (!pw || refreshingRoute.current) return;
+        refreshingRoute.current = true;
         setRoutingLoading(true);
-        setRoutingError('');
         try {
-            const { data, base } = await postWithFailover('/api/admin/routing-status', { password: pw }, preferredBaseRef);
+            const { data, base } = await postAdmin('/api/admin/routing-status', { password: pw, probe });
+            setRoutingError('');
             setRouting(data);
             setConnectedBase(base);
         } catch (err) {
@@ -898,20 +843,21 @@ export default function Admin() {
             }
             throw err;
         } finally {
+            refreshingRoute.current = false;
             setRoutingLoading(false);
         }
     }, []);
 
     const fetchAdminData = useCallback(async (pw) => {
         if (!pw) return;
-        const { data, base } = await postWithFailover('/api/admin/data', { password: pw }, preferredBaseRef);
+        const { data, base } = await postAdmin('/api/admin/data', { password: pw });
         setAdminData(data);
         setConnectedBase(base);
     }, []);
 
     const fetchMheStatus = useCallback(async (pw) => {
         if (!pw) return;
-        const { data, base } = await postWithFailover('/api/admin/mhe-watch/status', { password: pw }, preferredBaseRef);
+        const { data, base } = await postAdmin('/api/admin/mhe-watch/status', { password: pw });
         setMheStatus(data);
         setConnectedBase(base);
     }, []);
@@ -920,7 +866,7 @@ export default function Admin() {
         if (!pw) return;
         setInsightsLoading(true);
         try {
-            const { data, base } = await postWithFailover('/api/admin/insights', { password: pw, days }, preferredBaseRef);
+            const { data, base } = await postAdmin('/api/admin/insights', { password: pw, days });
             setInsights(data);
             setConnectedBase(base);
         } catch (err) {
@@ -930,20 +876,35 @@ export default function Admin() {
         }
     }, []);
 
-    const loadAll = useCallback(async (pw) => {
+    const loadAll = useCallback(async (pw, refresh = false) => {
         setLoading(true);
         setAuthError('');
+        setDashboardError('');
         try {
-            await fetchRouting(pw);
-            await Promise.all([
-                fetchAdminData(pw),
-                fetchMheStatus(pw).catch(() => {})
-            ]);
-            sessionStorage.setItem('iimt_admin_pw', pw);
-            setPassword(pw);
-            setAuthed(true);
-        } catch (err) {
-            setAuthError(err.message || 'Authentication failed');
+            let loaded = false;
+            if (!refresh) {
+                try {
+                    const { data, base } = await postAdmin('/api/admin/session', { password: pw });
+                    if (data.success !== true) throw new Error('Invalid admin response');
+                    setConnectedBase(base);
+                } catch (error) {
+                    // Older Render deployments authenticate through /data.
+                    if (error.status !== 404) throw error;
+                    await fetchAdminData(pw);
+                    loaded = true;
+                }
+                sessionStorage.setItem('iimt_admin_pw', pw);
+                setPassword(pw);
+                setPasswordInput('');
+                setAuthed(true);
+            }
+            // Slow optional panels must never keep the login form on screen.
+            void fetchRouting(pw).catch(() => {});
+            void fetchMheStatus(pw).catch(() => {});
+            if (!loaded) void fetchAdminData(pw).catch(error => setDashboardError(error.message));
+        } catch (error) {
+            sessionStorage.removeItem('iimt_admin_pw');
+            setAuthError(error.message || 'Authentication failed');
             setAuthed(false);
         } finally {
             setLoading(false);
@@ -951,28 +912,32 @@ export default function Admin() {
     }, [fetchRouting, fetchAdminData, fetchMheStatus]);
 
     useEffect(() => {
-        if (password) {
-            loadAll(password);
-        }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, []);
+        if (!savedPassword.current) return;
+        const timer = setTimeout(() => void loadAll(savedPassword.current), 0);
+        return () => clearTimeout(timer);
+    }, [loadAll]);
 
     useEffect(() => {
         if (!authed || !autoRefresh || activeTab !== 'routing') return;
-        const id = setInterval(() => {
-            fetchRouting(password).catch(() => {});
-        }, 30000);
-        return () => clearInterval(id);
+        const update = () => {
+            if (!document.hidden) void fetchRouting(password).catch(() => {});
+        };
+        const id = setInterval(update, 10000);
+        document.addEventListener('visibilitychange', update);
+        return () => {
+            clearInterval(id);
+            document.removeEventListener('visibilitychange', update);
+        };
     }, [authed, autoRefresh, activeTab, password, fetchRouting]);
 
-    const handleLogin = (e) => {
-        e.preventDefault();
-        if (!passwordInput.trim()) return;
-        loadAll(passwordInput);
+    const handleLogin = (event) => {
+        event.preventDefault();
+        if (!loading && passwordInput.trim()) void loadAll(passwordInput);
     };
 
     const handleLogout = () => {
         sessionStorage.removeItem('iimt_admin_pw');
+        savedPassword.current = '';
         setPassword('');
         setPasswordInput('');
         setAuthed(false);
@@ -986,7 +951,7 @@ export default function Admin() {
     const handleInspectUser = async (email) => {
         setUserDetailsLoading(true);
         try {
-            const { data } = await postWithFailover('/api/admin/user-details', { password, email }, preferredBaseRef);
+            const { data } = await postAdmin('/api/admin/user-details', { password, email });
             setSelectedUser(data);
         } catch (err) {
             alert(err.message || 'Failed to load user details');
@@ -999,7 +964,7 @@ export default function Admin() {
         setMheBusy(true);
         setMheMessage('');
         try {
-            const { data } = await postWithFailover(endpoint, { password, ...payload }, preferredBaseRef);
+            const { data } = await postAdmin(endpoint, { password, ...payload });
             setMheMessage(data.message || `${label} completed successfully.`);
             await fetchMheStatus(password).catch(() => {});
         } catch (err) {
@@ -1066,7 +1031,7 @@ export default function Admin() {
                             />
                             {authError && <div className="adm-alert adm-alert-error">{authError}</div>}
                             <button type="submit" className="adm-btn adm-btn-primary adm-btn-block" disabled={loading}>
-                                {loading ? 'Probing Backends…' : 'Unlock Control Room'}
+                                {loading ? 'Signing in…' : 'Unlock Control Room'}
                             </button>
                         </div>
                     </form>
@@ -1108,7 +1073,7 @@ export default function Admin() {
                         </div>
 
                         <div className="adm-actions">
-                            <button className="adm-btn adm-btn-ghost" onClick={() => loadAll(password)} disabled={loading}>
+                            <button className="adm-btn adm-btn-ghost" onClick={() => loadAll(password, true)} disabled={loading}>
                                 {loading ? 'Refreshing…' : '↻ Refresh All'}
                             </button>
                             <button className="adm-btn adm-btn-danger" onClick={handleLogout}>
@@ -1139,6 +1104,7 @@ export default function Admin() {
             </header>
 
             <main className="adm-container adm-main">
+                {dashboardError && <div role="alert" className="adm-alert adm-alert-error">{dashboardError}</div>}
                 {/* ==================== TAB 1: LIVE ROUTING ==================== */}
                 {activeTab === 'routing' && (
                     <>
@@ -1146,7 +1112,7 @@ export default function Admin() {
                             <div>
                                 <h2>Live Architecture &amp; Failover Status</h2>
                                 <p className="adm-section-sub">
-                                    Last probed: {formatIST(routing?.checkedAt)}
+                                    Last updated: {formatIST(routing?.checkedAt)}
                                     {routing?.switchedAt ? ` · Last backend switch: ${formatIST(routing.switchedAt)}` : ''}
                                 </p>
                             </div>
@@ -1157,11 +1123,11 @@ export default function Admin() {
                                         checked={autoRefresh}
                                         onChange={e => setAutoRefresh(e.target.checked)}
                                     />
-                                    Auto-refresh (30s)
+                                    Auto-refresh (10s)
                                 </label>
                                 <button
                                     className="adm-btn adm-btn-primary"
-                                    onClick={() => fetchRouting(password).catch(() => {})}
+                                    onClick={() => fetchRouting(password, true).catch(() => {})}
                                     disabled={routingLoading}
                                 >
                                     {routingLoading ? 'Probing…' : 'Probe Now'}
@@ -1171,44 +1137,7 @@ export default function Admin() {
 
                         {routingError && <div className="adm-alert adm-alert-error">{routingError}</div>}
 
-                        {/* Architecture Pipeline */}
-                        <div className="adm-flow-card">
-                            <div className="adm-flow-chain">
-                                <span className="adm-flow-node">Frontend</span>
-                                <span className="adm-flow-arrow">→</span>
-                                <span className={`adm-flow-node adm-mono ${
-                                    activeBackend === 'none'
-                                        ? 'adm-flow-node-err'
-                                        : activeBackend === 'unknown'
-                                            ? 'adm-flow-node-warn'
-                                            : 'adm-flow-node-ok'
-                                }`}>
-                                    Backend: {activeBackend.toUpperCase()}
-                                </span>
-                                <span className="adm-flow-arrow">→</span>
-                                <span className={`adm-flow-node adm-mono ${
-                                    activeDocker === 'none'
-                                        ? 'adm-flow-node-err'
-                                        : activeDocker === 'unknown'
-                                            ? 'adm-flow-node-warn'
-                                            : 'adm-flow-node-ok'
-                                }`}>
-                                    Docker Relay: {activeDocker.toUpperCase()}
-                                </span>
-                                <span className="adm-flow-arrow">→</span>
-                                <span className="adm-flow-node">
-                                    {routing?.olt?.target || 'IIM Trichy OLT'}
-                                </span>
-                            </div>
-
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px' }}>
-                                <span style={{ color: 'var(--text-muted)' }}>MongoDB:</span>
-                                <StatusPill
-                                    status={routing?.mongo?.connected ? 'active' : 'offline'}
-                                    label={routing?.mongo?.connected ? `Connected (${routing.mongo.dbName})` : 'Disconnected'}
-                                />
-                            </div>
-                        </div>
+                        <NetworkPath routing={routing} stale={Boolean(routingError)} live={autoRefresh} />
 
                         {/* Render Backends */}
                         <section>
@@ -1217,7 +1146,7 @@ export default function Admin() {
                                 {['primary', 'secondary'].map(role => {
                                     const health = backendHealth[role];
                                     const nodeState = getNodeState(role, activeBackend, health);
-                                    const isActive = activeBackend === role;
+                                    const isActive = nodeState === 'active';
                                     const isDown = nodeState === 'suspended' || nodeState === 'offline';
                                     const isServing = servingInstance === role;
 
@@ -1255,7 +1184,7 @@ export default function Admin() {
                             <div className="adm-section-head" style={{ marginBottom: '10px' }}>
                                 <h3 className="adm-label-cap" style={{ margin: 0 }}>OLT Docker Relays</h3>
                                 <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                                    Active relay ping:{' '}
+                                    Selected relay check:{' '}
                                     <strong style={{ color: dockerHealth.reachable ? '#34d399' : '#fda4af' }}>
                                         {dockerHealth.reachable === true
                                             ? `Reachable (${dockerHealth.latencyMs}ms)`
@@ -1269,13 +1198,8 @@ export default function Admin() {
                             <div className="adm-grid-2">
                                 {['primary', 'secondary'].map(role => {
                                     const probe = dockerHealth[role];
-                                    const effectiveHealth = probe || (
-                                        activeDocker === role
-                                            ? { reachable: dockerHealth.reachable, latencyMs: dockerHealth.latencyMs, error: dockerHealth.error }
-                                            : { reachable: activeDocker !== 'unknown' && activeDocker !== 'none' ? false : null }
-                                    );
-                                    const nodeState = getNodeState(role, activeDocker, effectiveHealth);
-                                    const isActive = activeDocker === role;
+                                    const nodeState = getNodeState(role, activeDocker, probe);
+                                    const isActive = nodeState === 'active';
                                     const isDown = nodeState === 'suspended' || nodeState === 'offline';
 
                                     return (

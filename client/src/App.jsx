@@ -4,14 +4,13 @@ import { GoogleOAuthProvider, GoogleLogin, googleLogout } from '@react-oauth/goo
 import {
   Clock, User as UserIcon, Info, Calendar, Table2, CalendarSync, LogOut,
   RefreshCw, ChevronLeft, ChevronRight, Hand, MessageSquare, ListTodo,
-  Settings, Download, Share, ClipboardCheck, ChevronDown, X, Sparkles, BookOpen
+  Settings, Download, Share, ClipboardCheck, ChevronDown, X, Sparkles
 } from 'lucide-react';
 import { Analytics } from '@vercel/analytics/react';
 
 // Modularized pieces
 import { TodoModal, TodoSummaryBar } from './TodoWidgets';
 import AdminPortal from './Admin';
-import AssignmentsTab from './AssignmentsTab';
 import AttendanceTab from './AttendanceTab';
 import { getInjectedStyles } from './injectedStyles';
 import {
@@ -36,13 +35,15 @@ export { trackEvent };
 
 
 function App() {
+  return /^\/admin\/?$/.test(window.location.pathname) ? <AdminPortal /> : <StudentPortal />;
+}
+
+function StudentPortal() {
+  const [signingIn, setSigningIn] = useState(false);
   const [user, setUser] = useState(null);
   const [authError, setAuthError] = useState('');
   
-  // Tab state synced with URL route (/assign or /)
-  const [activeTab, setActiveTab] = useState(() => {
-    return window.location.pathname === '/assign' ? 'assignments' : 'timetable';
-  });
+  const [activeTab, setActiveTab] = useState('timetable');
 
   const [section, setSection] = useState(() => {
     const stored = localStorage.getItem(SECTION_STORAGE_KEY);
@@ -106,14 +107,6 @@ function App() {
   const progressPollRef = useRef(null);
   const isFirstSectionRender = useRef(true);
 
-  // --- MCGRAW HILL ASSIGNMENTS STATE ---
-  const [mheUsername, setMheUsername] = useState(() => localStorage.getItem('iimt_mhe_user') || '');
-  const [mhePassword, setMhePassword] = useState('');
-  const [mheSectionId, setMheSectionId] = useState(() => localStorage.getItem('iimt_mhe_section') || '');
-  const [assignments, setAssignments] = useState(null);
-  const [isFetchingAssignments, setIsFetchingAssignments] = useState(false);
-  const [assignmentsError, setAssignmentsError] = useState('');
-
   const [showFeatureBanner, setShowFeatureBanner] = useState(false);
 
   const [deferredPrompt, setDeferredPrompt] = useState(null);
@@ -121,18 +114,9 @@ function App() {
   const [isIOS, setIsIOS] = useState(false);
   const [showIOSPrompt, setShowIOSPrompt] = useState(false);
 
-  // Listen for browser forward/back buttons or manual route navigation
   useEffect(() => {
-    const handlePopState = () => {
-      if (window.location.pathname === '/assign') {
-        setActiveTab('assignments');
-      } else if (activeTab === 'assignments') {
-        setActiveTab('timetable');
-      }
-    };
-    window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
-  }, [activeTab]);
+    if (/^\/assign\/?$/.test(window.location.pathname)) window.history.replaceState({}, '', '/');
+  }, []);
 
   useEffect(() => {
     const userAgent = window.navigator.userAgent.toLowerCase();
@@ -207,7 +191,7 @@ function App() {
       try {
         await navigator.share({
           title: 'IIM Trichy PGPM Portal',
-          text: 'Check out this awesome app to track your live timetable, assignments, and OLT attendance in one place!',
+          text: 'Check out this awesome app to track your live timetable and OLT attendance in one place!',
           url: window.location.origin,
         });
       } catch (err) {
@@ -349,11 +333,6 @@ function App() {
 
   const handleTabChange = (tab) => {
     setActiveTab(tab);
-    if (tab === 'assignments') {
-      window.history.pushState({}, '', '/assign');
-    } else if (window.location.pathname === '/assign') {
-      window.history.pushState({}, '', '/');
-    }
     trackEvent('tab_click', `tab_${tab}`);
   };
 
@@ -464,6 +443,8 @@ function App() {
   };
 
   const handleGoogleSuccess = async (credentialResponse) => {
+    if (signingIn) return;
+    setSigningIn(true);
     try {
       setAuthError('');
 
@@ -472,6 +453,7 @@ function App() {
         { token: credentialResponse.credential }
       );
 
+      if (!res.data?.user || !res.data?.token) throw new Error('Invalid sign-in response');
       setUser(res.data.user);
       setHasOltCreds(res.data.user.hasOltCreds);
 
@@ -499,6 +481,8 @@ function App() {
           'Authentication failed. Please try again.'
         );
       }
+    } finally {
+      setSigningIn(false);
     }
   };
 
@@ -669,48 +653,6 @@ function App() {
     } finally {
       setIsFetchingAttendance(false);
     
-    }
-  };
-
-  const fetchMcGrawAssignments = async () => {
-    if (!mheUsername || !mhePassword || !mheSectionId) {
-      setAssignmentsError('Please fill in all McGraw Hill credentials and Class Section ID.');
-      return;
-    }
-
-    trackEvent('button_click', 'fetch_mcgraw_assignments');
-    setIsFetchingAssignments(true);
-    setAssignmentsError('');
-
-    localStorage.setItem('iimt_mhe_user', mheUsername);
-    localStorage.setItem('iimt_mhe_section', mheSectionId);
-
-    try {
-      const token = localStorage.getItem('iimt_token');
-      const res = await axios.post(
-        `${API_BASE_URL}/api/assignments/fetch`,
-        {
-          mheUsername,
-          mhePassword,
-          sectionId: mheSectionId
-        },
-        {
-          headers: { Authorization: `Bearer ${token}` }
-        }
-      );
-
-      if (res.data && res.data.success) {
-        setAssignments(res.data.data);
-      } else {
-        setAssignmentsError('Failed to parse assignments data.');
-      }
-    } catch (err) {
-      setAssignmentsError(
-        err.response?.data?.error ||
-        'Error scraping assignments. Please check your credentials and Section ID.'
-      );
-    } finally {
-      setIsFetchingAssignments(false);
     }
   };
 
@@ -971,10 +913,6 @@ function App() {
 
   const injectedStyles = getInjectedStyles(hasTasksToday);
 
-  if (window.location.pathname === '/admin') {
-    return <AdminPortal injectedStyles={injectedStyles} />;
-  }
-
   if (!user) {
     return (
       <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID}>
@@ -1024,6 +962,7 @@ function App() {
               useOneTap
             />
 
+            {signingIn && <p role="status">Connecting to the portal&hellip;</p>}
             {authError && (
               <div
                 style={{
@@ -1604,20 +1543,6 @@ function App() {
 
             <button
               className={`nav-btn ${
-                activeTab === 'assignments'
-                  ? 'active'
-                  : ''
-              }`}
-              onClick={() =>
-                handleTabChange('assignments')
-              }
-            >
-              <BookOpen size={18} />
-              Assignments
-            </button>
-
-            <button
-              className={`nav-btn ${
                 activeTab === 'summary'
                   ? 'active'
                   : ''
@@ -1664,7 +1589,7 @@ function App() {
             </button>
           </div>
 
-          {activeTab !== 'attendance' && activeTab !== 'assignments' && (
+          {activeTab !== 'attendance' && (
             <div className="section-selector-container">
               <span className="section-label">
                 Select Section
@@ -1886,21 +1811,6 @@ function App() {
                     </div>
                   </div>
                 )}
-
-              {activeTab === 'assignments' && (
-                <AssignmentsTab
-                  mheUsername={mheUsername}
-                  setMheUsername={setMheUsername}
-                  mhePassword={mhePassword}
-                  setMhePassword={setMhePassword}
-                  mheSectionId={mheSectionId}
-                  setMheSectionId={setMheSectionId}
-                  assignments={assignments}
-                  assignmentsError={assignmentsError}
-                  isFetchingAssignments={isFetchingAssignments}
-                  fetchMcGrawAssignments={fetchMcGrawAssignments}
-                />
-              )}
 
               {activeTab === 'attendance' && (
                 <AttendanceTab
@@ -2356,27 +2266,6 @@ function App() {
           >
             <Calendar size={24} />
             <span>Timetable</span>
-          </button>
-
-          <button
-            type="button"
-            className={`mobile-bottom-nav-btn ${
-              activeTab === 'assignments'
-                ? 'active'
-                : ''
-            }`}
-            onClick={() =>
-              handleTabChange('assignments')
-            }
-            aria-label="Assignments"
-            aria-current={
-              activeTab === 'assignments'
-                ? 'page'
-                : undefined
-            }
-          >
-            <BookOpen size={24} />
-            <span>Assign</span>
           </button>
 
           <button

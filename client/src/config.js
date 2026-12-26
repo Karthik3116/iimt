@@ -9,7 +9,7 @@ import { installRouting } from './routing.js';
 
 const configured = import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '');
 export const API_BASE_URL = configured || (import.meta.env.PROD ? origins.primary : 'http://localhost:5000');
-if (API_BASE_URL === origins.primary) installRouting(axios);
+if (Object.values(origins).includes(API_BASE_URL)) installRouting(axios, API_BASE_URL);
 
 export const SWIPE_THRESHOLD = 40;
 export const SWIPE_HINT_MAX_SHOWS = 3;
@@ -23,7 +23,8 @@ export const BANNER_START_KEY = 'iimt_attendance_banner_start';
 axios.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401 && window.location.pathname !== '/admin') {
+    if (error.response?.status === 401 && !error.config?.url?.includes('/api/auth/google') &&
+        !error.config?.url?.includes('/api/admin/') && window.location.pathname !== '/admin') {
       googleLogout();
       localStorage.removeItem('iimt_user');
       localStorage.removeItem('iimt_token');

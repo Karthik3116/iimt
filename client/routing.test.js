@@ -33,6 +33,66 @@ import axios from 'axios';
 import { installRouting } from './src/routing.js';
 import { origins } from './src/origins.js';
 
+for (const path of ['/api/auth/google', '/api/admin/session']) {
+  test(path + ' sends credentials only to the working API despite a stale route', async t => {
+    const probes = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      probes.push([url, options.body]);
+      if (url === '/api/backend') return Response.json({ active: 'primary' });
+      if (url.startsWith(origins.primary)) return new Response('Service Suspended', { status: 503 });
+      return Response.json({ ready: true, active: 'secondary' });
+    });
+    const requests = [];
+    const api = axios.create({ adapter: async config => {
+      requests.push(config.url);
+      return { config, status: 200, data: { success: true } };
+    } });
+    api.isCancel = axios.isCancel;
+    installRouting(api);
+    await api.post(origins.primary + path, { token: 'sample' });
+    assert.deepEqual(requests, [origins.secondary + path]);
+    assert.deepEqual(probes, [
+      ['/api/backend', undefined], [origins.primary + '/health/ready', undefined],
+      [origins.secondary + '/health/ready', undefined]
+    ]);
+  });
+
+  test(path + ' retries once when login returns 503 despite a healthy readiness check', async t => {
+    t.mock.method(globalThis, 'fetch', async url =>
+      Response.json(url === '/api/backend' ? { active: 'primary' } : { ready: true }));
+    const attempts = [];
+    const api = axios.create({ adapter: async config => {
+      attempts.push(config.url);
+      if (config.url.startsWith(origins.primary)) {
+        throw Object.assign(new Error('Unavailable'), { config, response: { status: 503 } });
+      }
+      return { config, status: 200, data: { success: true } };
+    } });
+    api.isCancel = axios.isCancel;
+    installRouting(api);
+    await api.post(origins.primary + path, { token: 'sample' });
+    await api.get(origins.primary + '/api/user/me');
+    assert.deepEqual(attempts, [
+      origins.primary + path, origins.secondary + path, origins.secondary + '/api/user/me'
+    ]);
+  });
+}
+
+test('admin password rejection never triggers failover', async t => {
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url);
+    return Response.json({ active: 'secondary', ready: true });
+  });
+  const api = axios.create({ adapter: async config => {
+    throw Object.assign(new Error('Invalid password'), { config, response: { status: 401, data: {} } });
+  } });
+  api.isCancel = axios.isCancel;
+  installRouting(api);
+  await assert.rejects(api.post(origins.primary + '/api/admin/session', {}), /Invalid password/);
+  assert.deepEqual(calls, ['/api/backend', origins.secondary + '/health/ready']);
+});
+
 test('parallel API failures share one check and retry on the backup', async t => {
   let calls = 0;
   t.mock.method(globalThis, 'fetch', async (_, options) => {

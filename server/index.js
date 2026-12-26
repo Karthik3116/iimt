@@ -2,7 +2,7 @@ require("dotenv").config();
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
-const { createOltRelay } = require('./oltRelay');
+const { createOltRelay, isHealthyRelay } = require('./oltRelay');
 const ExcelJS = require('exceljs');
 const mongoose = require('mongoose');
 const { OAuth2Client } = require('google-auth-library');
@@ -49,6 +49,7 @@ const PASSWORD_ROUTES = new Set([
     '/api/assignments/fetch',
     '/api/admin/data',
     '/api/admin/routing-status',
+    '/api/admin/session',
     '/api/admin/user-details',
     '/api/admin/insights',
     '/api/admin/mhe-watch/status',
@@ -97,37 +98,6 @@ const routeKey = { _id: 'active' };
 // Initialize OLT relay right after routingStore so it is always ready for health/admin routes
 const oltRelay = createOltRelay({ routingStore });
 
-function getDockerUrls() {
-    return {
-        primary: (
-            oltRelay?.urls?.primary ||
-            process.env.PRIMARY_DOCKER_URL ||
-            process.env.OLT_RELAY_PRIMARY_URL ||
-            process.env.OLT_RELAY_URL ||
-            ''
-        ).replace(/\/+$/, ''),
-        secondary: (
-            oltRelay?.urls?.secondary ||
-            process.env.SECONDARY_DOCKER_URL ||
-            process.env.OLT_RELAY_SECONDARY_URL ||
-            process.env.OLT_RELAY_BACKUP_URL ||
-            ''
-        ).replace(/\/+$/, '')
-    };
-}
-
-function normalizeRole(val, urlsMap = {}) {
-    if (!val) return null;
-    const raw = typeof val === 'object' ? (val.active || val.role || val.name || val.url || '') : val;
-    const str = String(raw).trim().toLowerCase().replace(/\/+$/, '');
-    if (str === 'primary' || str === 'secondary') return str;
-    for (const role of ['primary', 'secondary']) {
-        const candidate = (urlsMap[role] || '').trim().toLowerCase().replace(/\/+$/, '');
-        if (candidate && (str === candidate || str.includes(candidate))) return role;
-    }
-    return null;
-}
-
 function detectServingInstance(req) {
     if (backendRole === 'primary' || backendRole === 'secondary') return backendRole;
     const reqHost = String(req?.get?.('host') || '').toLowerCase();
@@ -139,95 +109,26 @@ function detectServingInstance(req) {
     return 'standalone';
 }
 
-async function probeEndpoint(url, { expectReadyJson = false, timeoutMs = 4500 } = {}) {
-    if (!url || !/^https?:\/\//i.test(url)) {
-        return {
-            url: url || null,
-            reachable: null,
-            suspended: false,
-            httpStatus: null,
-            latencyMs: null,
-            error: 'URL not configured'
-        };
-    }
-    const cleanUrl = url.replace(/\/+$/, '');
-    const targetUrl = expectReadyJson ? `${cleanUrl}/health/ready` : `${cleanUrl}/health`;
-    const t0 = Date.now();
+// Only an explicit admin probe contacts standby services. Polling reads recent observations.
+async function probeEndpoint(origin, api) {
+    const started = Date.now();
     try {
-        const res = await fetch(targetUrl, {
-            signal: AbortSignal.timeout(timeoutMs),
-            redirect: 'follow'
+        const response = await fetch(new URL(api ? '/health/ready' : '/', origin), {
+            signal: AbortSignal.timeout(4500), redirect: 'error', cache: 'no-store'
         });
-        const latencyMs = Date.now() - t0;
-        const text = await res.text();
-        const suspended = /service has been suspended/i.test(text);
-
-        if (suspended) {
-            return {
-                url: cleanUrl,
-                reachable: false,
-                suspended: true,
-                httpStatus: res.status,
-                latencyMs,
-                error: 'This service has been suspended.'
-            };
-        }
-
-        if (expectReadyJson) {
-            let json = null;
-            try { json = JSON.parse(text); } catch { /* non-JSON body */ }
-            const ok = res.ok && json?.ready === true;
-            return {
-                url: cleanUrl,
-                reachable: ok,
-                suspended: false,
-                httpStatus: res.status,
-                latencyMs,
-                reportedActive: json?.active || null,
-                reportedOltRelay: json?.oltRelay || null,
-                error: ok ? null : `Unhealthy response (HTTP ${res.status})`
-            };
-        }
-
-        // Fallback to '/' for Docker relays that do not expose '/health'
-        if (res.status === 404) {
-            const t1 = Date.now();
-            const rootRes = await fetch(`${cleanUrl}/`, {
-                signal: AbortSignal.timeout(timeoutMs),
-                redirect: 'follow'
-            });
-            const rootLatency = Date.now() - t1;
-            const rootText = await rootRes.text();
-            const rootSuspended = /service has been suspended/i.test(rootText);
-            return {
-                url: cleanUrl,
-                reachable: rootRes.ok && !rootSuspended,
-                suspended: rootSuspended,
-                httpStatus: rootRes.status,
-                latencyMs: rootLatency,
-                error: rootSuspended
-                    ? 'This service has been suspended.'
-                    : (rootRes.ok ? null : `HTTP ${rootRes.status}`)
-            };
-        }
-
+        const text = await response.text();
+        const suspended = /service (has been )?suspended/i.test(text);
+        let data;
+        try { data = JSON.parse(text); } catch { /* HTML outage page */ }
+        const reachable = api ? response.ok && data?.ready === true :
+            isHealthyRelay({ status: response.status, data });
         return {
-            url: cleanUrl,
-            reachable: res.ok,
-            suspended: false,
-            httpStatus: res.status,
-            latencyMs,
-            error: res.ok ? null : `HTTP ${res.status}`
+            reachable, suspended, httpStatus: response.status, checkedAt: new Date(),
+            latencyMs: Date.now() - started,
+            error: reachable ? null : suspended ? 'Service suspended' : 'Invalid health response'
         };
-    } catch (err) {
-        return {
-            url: cleanUrl,
-            reachable: false,
-            suspended: false,
-            httpStatus: null,
-            latencyMs: Date.now() - t0,
-            error: err.name === 'TimeoutError' ? 'Timed out' : (err.message || 'Unreachable')
-        };
+    } catch {
+        return { reachable: false, checkedAt: new Date(), latencyMs: Date.now() - started, error: 'Probe failed or timed out' };
     }
 }
 
@@ -692,157 +593,83 @@ app.post('/api/admin/data', strictLimiter, async (req, res) => {
     }
 });
 
-// Live architecture routing status for Admin Control Room
-app.post('/api/admin/routing-status', adminRoutingLimiter, async (req, res) => {
-    try {
-        if (!req.body?.password || req.body.password !== ADMIN_PASSWORD) {
-            return res.status(401).json({ error: 'Invalid admin password' });
-        }
-
-        const mongoConnected = mongoose.connection.readyState === 1;
-        const servingInstance = detectServingInstance(req);
-        const dockerUrls = getDockerUrls();
-
-        // 1. Read persisted routing docs from MongoDB backendRouting collection
-        const allRoutingDocs = mongoConnected
-            ? await routingStore().find({}).toArray().catch(() => [])
-            : [];
-        const backendRouteDoc = allRoutingDocs.find(d => d._id === 'active') || null;
-        const relayRouteDoc = allRoutingDocs.find(d => d._id !== 'active' && (d.active || d.relay || d.activeRelay)) || null;
-
-        // 2. Live-probe both Render backends + run oltRelay.ping() + probe Docker URLs in parallel
-        const selfHealth = (role) => ({
-            url: backendUrls[role],
-            reachable: mongoConnected,
-            suspended: false,
-            httpStatus: mongoConnected ? 200 : 503,
-            latencyMs: 0,
-            self: true,
-            error: mongoConnected ? null : 'MongoDB disconnected'
-        });
-
-        const primaryBackendPromise = servingInstance === 'primary'
-            ? Promise.resolve(selfHealth('primary'))
-            : probeEndpoint(backendUrls.primary, { expectReadyJson: true });
-
-        const secondaryBackendPromise = servingInstance === 'secondary'
-            ? Promise.resolve(selfHealth('secondary'))
-            : probeEndpoint(backendUrls.secondary, { expectReadyJson: true });
-
-        const dockerPingPromise = (async () => {
-            if (typeof oltRelay?.ping !== 'function') {
-                return { reachable: null, latencyMs: null, result: null, error: 'oltRelay.ping unavailable' };
-            }
-            const t0 = Date.now();
-            try {
-                const result = await oltRelay.ping();
-                return { reachable: true, latencyMs: Date.now() - t0, result, error: null };
-            } catch (err) {
-                return { reachable: false, latencyMs: Date.now() - t0, result: null, error: err.message || 'Docker relay unreachable' };
-            }
-        })();
-
-        const primaryDockerPromise = dockerUrls.primary
-            ? probeEndpoint(dockerUrls.primary, { expectReadyJson: false })
-            : Promise.resolve(null);
-        const secondaryDockerPromise = dockerUrls.secondary
-            ? probeEndpoint(dockerUrls.secondary, { expectReadyJson: false })
-            : Promise.resolve(null);
-
-        const [
-            primaryBackendHealth,
-            secondaryBackendHealth,
-            dockerPing,
-            primaryDockerProbe,
-            secondaryDockerProbe
-        ] = await Promise.all([
-            primaryBackendPromise,
-            secondaryBackendPromise,
-            dockerPingPromise,
-            primaryDockerPromise,
-            secondaryDockerPromise
-        ]);
-
-        // 3. Reconcile activeBackend & auto-heal MongoDB if the stored active backend is down/suspended
-        let storedActiveBackend = normalizeRole(backendRouteDoc?.active, backendUrls) || 'primary';
-        let activeBackend = storedActiveBackend;
-
-        const storedPeerDown =
-            (storedActiveBackend === 'primary' && primaryBackendHealth.reachable === false) ||
-            (storedActiveBackend === 'secondary' && secondaryBackendHealth.reachable === false);
-
-        if (storedPeerDown && (servingInstance === 'primary' || servingInstance === 'secondary') && servingInstance !== storedActiveBackend && mongoConnected) {
-            try {
-                takeover ??= verifyTakeover(servingInstance).finally(() => { takeover = undefined; });
-                activeBackend = await takeover;
-                storedActiveBackend = activeBackend;
-            } catch {
-                activeBackend = servingInstance;
-            }
-        } else if (storedPeerDown) {
-            if (primaryBackendHealth.reachable) activeBackend = 'primary';
-            else if (secondaryBackendHealth.reachable) activeBackend = 'secondary';
-            else activeBackend = 'none';
-        }
-
-        // 4. Reconcile activeDocker from live oltRelay state (never blindly default to 'primary')
-        let activeDocker =
-            normalizeRole(oltRelay?.active, dockerUrls) ||
-            normalizeRole(dockerPing.result, dockerUrls) ||
-            normalizeRole(relayRouteDoc?.active || relayRouteDoc?.relay || relayRouteDoc?.activeRelay, dockerUrls);
-
-        if (!activeDocker) {
-            if (primaryDockerProbe?.reachable === true) activeDocker = 'primary';
-            else if (secondaryDockerProbe?.reachable === true) activeDocker = 'secondary';
-            else if (dockerPing.reachable === false) activeDocker = 'none';
-            else activeDocker = 'unknown';
-        }
-
-        // If the live probe explicitly shows the chosen docker node is down while the other is up, reflect reality
-        if (activeDocker === 'primary' && primaryDockerProbe?.reachable === false && secondaryDockerProbe?.reachable === true) {
-            activeDocker = 'secondary';
-        } else if (activeDocker === 'secondary' && secondaryDockerProbe?.reachable === false && primaryDockerProbe?.reachable === true) {
-            activeDocker = 'primary';
-        } else if (dockerPing.reachable === false && primaryDockerProbe?.reachable !== true && secondaryDockerProbe?.reachable !== true) {
-            activeDocker = 'none';
-        }
-
-        res.json({
-            activeBackend,
-            storedActiveBackend,
-            servingInstance,
-            activeDocker,
-            backendUrls,
-            backendHealth: {
-                primary: primaryBackendHealth,
-                secondary: secondaryBackendHealth
-            },
-            dockerUrls: {
-                primary: dockerUrls.primary || 'Primary Docker Relay',
-                secondary: dockerUrls.secondary || 'Secondary Docker Relay'
-            },
-            dockerHealth: {
-                reachable: dockerPing.reachable,
-                latencyMs: dockerPing.latencyMs,
-                active: activeDocker,
-                error: dockerPing.error,
-                primary: primaryDockerProbe,
-                secondary: secondaryDockerProbe
-            },
-            mongo: {
-                connected: mongoConnected,
-                dbName: mongoose.connection.name || 'Shared MongoDB'
-            },
-            olt: {
-                target: 'IIM Trichy OLT',
-                url: process.env.OLT_BASE_URL || 'OLT Portal'
-            },
-            switchedAt: backendRouteDoc?.switchedAt || null,
-            checkedAt: new Date().toISOString()
-        });
-    } catch (err) {
-        res.status(500).json({ error: err.message || 'Failed to read routing status' });
+// Password verification does not wait on analytics, MongoDB or external services.
+const adminLoginLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    max: 15,
+    skipSuccessfulRequests: true,
+    message: { error: 'Too many login attempts. Please try again later.' }
+});
+app.post('/api/admin/session', adminLoginLimiter, (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!req.body?.password || req.body.password !== ADMIN_PASSWORD) {
+        return res.status(401).json({ error: 'Invalid admin password' });
     }
+    res.json({ success: true, servingInstance: detectServingInstance(req) });
+});
+
+let recentProbes = {};
+let probeInFlight;
+async function probeAll(servingInstance) {
+    const roles = ['primary', 'secondary'];
+    const [apis, relays] = await Promise.all([
+        Promise.all(roles.map(role => role === servingInstance ? null : probeEndpoint(backendUrls[role], true))),
+        Promise.all(roles.map(role => probeEndpoint(oltRelay.urls[role], false)))
+    ]);
+    recentProbes = {
+        at: Date.now(), api: { primary: apis[0], secondary: apis[1] },
+        docker: { primary: relays[0], secondary: relays[1] }
+    };
+}
+
+app.post('/api/admin/routing-status', adminRoutingLimiter, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!req.body?.password || req.body.password !== ADMIN_PASSWORD) {
+        return res.status(401).json({ error: 'Invalid admin password' });
+    }
+
+    const servingInstance = detectServingInstance(req);
+    if (req.body.probe === true && (!recentProbes.at || Date.now() - recentProbes.at >= 5000)) {
+        probeInFlight ??= probeAll(servingInstance).finally(() => { probeInFlight = undefined; });
+        await probeInFlight;
+    }
+    const probes = Date.now() - recentProbes.at < 60000 ? recentProbes : {};
+    const backendHealth = { ...probes.api };
+    const dockerHealth = {};
+    for (const role of ['primary', 'secondary']) {
+        const live = oltRelay.health[role];
+        const probe = probes.docker?.[role];
+        const latest = !probe || live?.checkedAt > probe.checkedAt ? live : probe;
+        if (latest && Date.now() - latest.checkedAt < 300000) dockerHealth[role] = latest;
+    }
+    let mongoConnected = mongoose.connection.readyState === 1;
+    let route;
+    if (mongoConnected) {
+        try {
+            route = await routingStore().findOne(routeKey, { timeoutMS: 2500 });
+        } catch { mongoConnected = false; }
+    }
+    if (Object.hasOwn(backendUrls, servingInstance)) {
+        backendHealth[servingInstance] = {
+            reachable: true, httpStatus: 200, self: true, checkedAt: new Date()
+        };
+    }
+    // Report the actual serving process and its in-memory selection. A probe never changes either.
+    const activeDocker = oltRelay.active;
+    const activeHealth = dockerHealth[activeDocker];
+    res.json({
+        servingInstance, activeBackend: servingInstance, backendUrls, backendHealth,
+        storedActiveBackend: mongoConnected ? route?.active ?? 'primary' : null,
+        switchedAt: route?.switchedAt ?? null,
+        activeDocker, dockerUrls: oltRelay.urls,
+        dockerHealth: {
+            ...dockerHealth, reachable: activeHealth?.reachable ?? null,
+            latencyMs: activeHealth?.latencyMs ?? null, error: activeHealth?.error ?? null
+        },
+        mongo: { connected: mongoConnected, dbName: mongoose.connection.name },
+        olt: { target: 'IIM Trichy OLT', lastFetch: oltRelay.lastFetch },
+        checkedAt: new Date().toISOString()
+    });
 });
 
 app.post('/api/admin/user-details', strictLimiter, async (req, res) => {

@@ -44,15 +44,26 @@ function createOltRelay({ routingStore, env = process.env, http = axios }) {
     };
     let active;
     let checking;
+    const health = {};
+    let lastFetch = null;
 
     async function ready(name) {
+        const started = Date.now();
+        let response;
         try {
             // A sleeping Render service can take close to a minute to wake.
-            const response = await http.get(relays[name].health, { timeout: 60000, maxRedirects: 0 });
-            return isHealthyRelay(response);
-        } catch {
-            return false;
+            response = await http.get(relays[name].health, { timeout: 60000, maxRedirects: 0 });
+        } catch (error) {
+            response = error.response;
         }
+        const reachable = isHealthyRelay(response);
+        const suspended = typeof response?.data === 'string' && /service (has been )?suspended/i.test(response.data);
+        health[name] = {
+            reachable, suspended, httpStatus: response?.status ?? null,
+            latencyMs: Date.now() - started, checkedAt: new Date(),
+            error: reachable ? null : suspended ? 'Service suspended' : 'Relay unavailable'
+        };
+        return reachable;
     }
 
     // Verify the saved choice on startup and on the existing keep-alive timer.
@@ -111,6 +122,7 @@ function createOltRelay({ routingStore, env = process.env, http = axios }) {
             throw error;
         }
         const { status, data } = response;
+        lastFetch = { role: name, at: new Date(), success: status === 200 && data?.success === true };
         if (status === 401 || status === 403) {
             console.error('[OLT Relay] Check the relay secret for', name);
             throw Object.assign(new Error('Attendance relay authorization failed. Please contact the portal administrator.'), {
@@ -144,6 +156,9 @@ function createOltRelay({ routingStore, env = process.env, http = axios }) {
     return {
         fetchAttendance,
         ping: () => check(),
+        urls: { primary: relays.primary.health, secondary: relays.secondary.health },
+        get health() { return health; },
+        get lastFetch() { return lastFetch; },
         get active() { return active ?? null; }
     };
 }

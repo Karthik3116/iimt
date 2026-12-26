@@ -1,0 +1,82 @@
+.adm-root .adm-flow-card.net-map {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  background: radial-gradient(ellipse at center, rgba(16,185,129,.045), transparent 74%), var(--bg-card);
+}
+.net-map .net-head, .net-map .net-switch, .net-map .net-node {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.net-map .net-head { justify-content: space-between; font-size: 15px; }
+.net-map .net-head span, .net-map .net-key { color: var(--text-muted); font-size: 12px; }
+.net-map .net-head .net-live { color: #6ee7b7; }
+.net-map .net-live::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 9px var(--green);
+}
+.net-map .net-tree { width: min(100%, 680px); margin: auto; text-align: center; }
+.net-map .net-node {
+  justify-content: center;
+  width: min(100%, 224px);
+  min-height: 55px;
+  margin: auto;
+  padding: 7px 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: 13px;
+  transition: box-shadow .35s, border-color .35s;
+}
+.net-map .net-node svg { flex-shrink: 0; }
+.net-map .net-node small { display: block; font-size: 11px; }
+.net-map .net-node.net-down { color: #fda4af; border-color: var(--red-soft); }
+.net-map .net-node.net-on {
+  background: var(--green-soft);
+  border-color: var(--green);
+  color: #6ee7b7;
+  box-shadow: 0 0 16px rgba(16,185,129,.22), inset 0 0 16px rgba(16,185,129,.05);
+}
+.net-map .net-node.net-on strong { color: var(--text); }
+.net-map .net-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.net-map .net-pair .net-node { width: min(calc(100% - 10px), 224px); height: 100%; }
+.net-map .net-switch {
+  justify-content: center;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  gap: 6px;
+}
+.net-map .net-switch svg { color: var(--accent-hover); }
+.net-map .net-link { width: 2px; height: 22px; margin: auto; background: var(--border-strong); }
+.net-map .net-link.net-on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.net-map .net-wire { width: 100%; height: 24px; display: block; overflow: visible; }
+.net-map .net-merge { transform: scaleY(-1); }
+.net-map .net-wire path {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.net-map .net-wire path.net-wire-on {
+  stroke: #34d399;
+  filter: drop-shadow(0 0 3px var(--green));
+  animation: net-glow 2.2s ease-in-out infinite alternate;
+}
+@keyframes net-glow { from { opacity: .68; } to { opacity: 1; } }
+.net-map .net-key { text-align: center; }
+@media (max-width: 520px) {
+  .adm-root .adm-flow-card.net-map { padding: 14px 8px; }
+  .net-map .net-pair .net-node { flex-direction: column; gap: 3px; padding: 8px 3px; font-size: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .net-map .net-wire path.net-wire-on { animation: none; }
+}
