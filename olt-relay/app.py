@@ -1,9 +1,10 @@
-import gc
 import os
 import re
 import threading
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
+from contextlib import contextmanager
+from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
 
 from bs4 import BeautifulSoup
 from curl_cffi import requests as cf_requests
@@ -204,6 +205,10 @@ def extract_attendance(html: str, roll_no: str):
     }
 
 
+class DynamicLogin(Exception):
+    """The initial HTML requires rendering before a login can be attempted."""
+
+
 def is_cf_response(resp) -> bool:
     if resp.headers.get("cf-mitigated"):
         return True
@@ -261,9 +266,11 @@ def scrape_olt_curl(username: str, password: str, section: str, term: str) -> di
     if is_cf_response(r1):
         raise RuntimeError(f"CLOUDFLARE_BLOCK:curl_cffi GET blocked (HTTP {r1.status_code}, ray: {r1.headers.get('cf-ray', 'n/a')})")
 
+    if r1.status_code != 200 or urlsplit(r1.url).netloc != urlsplit(BASE_URL).netloc:
+        raise RuntimeError("Unexpected OLT login response")
     state = parse_full_form(r1.text)
-    if "__VIEWSTATE" not in state:
-        raise RuntimeError("curl_cffi: login form missing __VIEWSTATE")
+    if not state.get("__VIEWSTATE") or "ctl00$Login1$LoginView1$Password" not in state:
+        raise DynamicLogin()
 
     state["ctl00$Login1$LoginView1$UserName"] = username
     state["ctl00$Login1$LoginView1$Password"] = password
@@ -293,6 +300,8 @@ def scrape_olt_curl(username: str, password: str, section: str, term: str) -> di
     if is_cf_response(r2):
         raise RuntimeError(f"CLOUDFLARE_BLOCK:curl_cffi POST blocked (HTTP {r2.status_code}, ray: {r2.headers.get('cf-ray', 'n/a')})")
 
+    if r2.status_code >= 400:
+        raise RuntimeError("OLT login unavailable")
     if "pageRedirect||" not in r2.text:
         raise ValueError("INVALID_CREDS")
 
@@ -300,6 +309,8 @@ def scrape_olt_curl(username: str, password: str, section: str, term: str) -> di
     if is_cf_response(r3):
         raise RuntimeError(f"CLOUDFLARE_BLOCK:curl_cffi attendance GET blocked (HTTP {r3.status_code})")
 
+    if r3.status_code != 200 or "__VIEWSTATE" not in r3.text:
+        raise RuntimeError("OLT attendance form unavailable")
     state = parse_full_form(r3.text)
     subject_options = get_subject_options(r3.text)
 
@@ -337,7 +348,7 @@ def scrape_olt_curl(username: str, password: str, section: str, term: str) -> di
 
 
 # ============================================================
-# TIER 2: LOW-RAM HEADLESS CAMOUFOX FALLBACK (NO XVFB)
+# TIER 2: RENDER JAVASCRIPT-DEPENDENT OLT FORMS
 # ============================================================
 
 def dropdown_postback_browser(page, state: dict, field: str, value: str) -> str:
@@ -365,6 +376,8 @@ def dropdown_postback_browser(page, state: dict, field: str, value: str) -> str:
                 cfRay: xhr.getResponseHeader('cf-ray') || '',
                 text: xhr.responseText || ''
             });
+            xhr.timeout = 12000;
+            xhr.ontimeout = () => reject(new Error('OLT dropdown timeout'));
             xhr.onerror = () => reject(new Error('XHR error during OLT dropdown postback'));
             xhr.send(bodyStr);
         })""",
@@ -376,146 +389,127 @@ def dropdown_postback_browser(page, state: dict, field: str, value: str) -> str:
             f"CLOUDFLARE_BLOCK:Dropdown POST blocked (HTTP {res['status']}, ray: {res['cfRay']})"
         )
 
+    if res["status"] != 200:
+        raise RuntimeError("Attendance dropdown unavailable")
     update_state(state, res["text"])
     state[field] = value
     return res["text"]
 
 
-def wait_if_cloudflare(page, max_seconds=12):
-    for _ in range(max_seconds):
-        title = (page.title() or "").lower()
-        if "just a moment" not in title and "attention required" not in title:
-            return
-        for frame in page.frames:
-            if "challenges.cloudflare.com" in frame.url:
-                try:
-                    box = frame.frame_element().bounding_box()
-                    if box:
-                        page.mouse.click(box["x"] + 30, box["y"] + box["height"] / 2)
-                except Exception:
-                    pass
-        page.wait_for_timeout(1000)
+@contextmanager
+def browser_page():
+    with sync_playwright() as driver:
+        browser = driver.chromium.launch(headless=True, timeout=15000)
+        try:
+            page = browser.new_page()
+            page.set_default_timeout(12000)
+            yield page
+        finally:
+            browser.close()
 
 
-def scrape_olt_camoufox(username: str, password: str, section: str, term: str) -> dict:
-    from camoufox.sync_api import Camoufox
+def check_page(page, response):
+    if not response or not page.url.startswith(BASE_URL + "/"):
+        raise RuntimeError("Unexpected OLT destination")
+    if (response.headers.get("cf-mitigated") or response.status in (403, 503)
+            or "just a moment" in page.title().lower()):
+        raise RuntimeError("CLOUDFLARE_BLOCK:Interactive verification required")
+    if response.status != 200:
+        raise RuntimeError("OLT unavailable")
 
+
+def scrape_olt_browser(username: str, password: str, section: str, term: str) -> dict:
     resolved_term = term if term in TERMS else "Term-II"
     subjects = TERMS[resolved_term]
     clean_section = str(section or "A").strip().upper()
     t0 = time.time()
 
-    log("Launching low-RAM headless Camoufox fallback...")
-    try:
-        with Camoufox(
-            headless=True,
-            humanize=True,
-            block_images=True,
-            window=(1280, 720),
-            i_know_what_im_doing=True,
-            firefox_user_prefs={
-                "dom.ipc.processCount": 1,
-                "browser.cache.memory.enable": False,
-                "browser.cache.disk.enable": False,
-                "media.memory_cache_max_size": 0,
-                "image.mem.surfacecache.max_size_kb": 16384,
-            },
-        ) as browser:
-            page = browser.new_page()
-            page.set_default_timeout(25000)
+    log("Rendering the OLT login form")
+    with browser_page() as page:
+        res = page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=18000)
+        check_page(page, res)
+        user_input = page.locator(
+            'input[name="ctl00$Login1$LoginView1$UserName"], #ctl00_Login1_LoginView1_UserName'
+        ).first
+        pass_input = page.locator(
+            'input[name="ctl00$Login1$LoginView1$Password"], #ctl00_Login1_LoginView1_Password'
+        ).first
+        login_btn = page.locator(
+            '#ctl00_Login1_LoginView1_ButtonLogin, [name="ctl00$Login1$LoginView1$ButtonLogin"], input[type="submit"], button[type="submit"]'
+        ).first
 
-            res = page.goto(LOGIN_URL, wait_until="domcontentloaded")
-            log(f"Camoufox GET login: HTTP {res.status if res else 0} ({time.time() - t0:.1f}s)")
-            wait_if_cloudflare(page, 12)
+        user_input.wait_for(state="visible")
+        pass_input.wait_for(state="visible")
+        # Never submit saved credentials after a redirect to another origin.
+        if not page.url.startswith(BASE_URL + "/") or not pass_input.evaluate(
+            "input => input.form && new URL(input.form.action).origin === location.origin"
+        ):
+            raise RuntimeError("Unexpected OLT login destination")
+        user_input.fill(username)
+        pass_input.fill(password)
 
-            user_input = page.locator(
-                'input[name="ctl00$Login1$LoginView1$UserName"], #ctl00_Login1_LoginView1_UserName'
-            ).first
-            pass_input = page.locator(
-                'input[name="ctl00$Login1$LoginView1$Password"], #ctl00_Login1_LoginView1_Password'
-            ).first
-            login_btn = page.locator(
-                '#ctl00_Login1_LoginView1_ButtonLogin, [name="ctl00$Login1$LoginView1$ButtonLogin"], input[type="submit"], button[type="submit"]'
-            ).first
+        with page.expect_response(
+            lambda r: r.url.startswith(BASE_URL + "/") and r.request.method == "POST",
+            timeout=15000,
+        ) as resp_info:
+            login_btn.click()
 
-            if not user_input.is_visible():
-                status = res.status if res else 0
-                ray = res.headers.get("cf-ray") if res else "n/a"
-                raise RuntimeError(f"CLOUDFLARE_BLOCK:Camoufox login page blocked (HTTP {status}, ray: {ray})")
-
-            user_input.click()
-            user_input.fill(username)
-            pass_input.click()
-            pass_input.fill(password)
-            page.wait_for_timeout(300)
-
-            with page.expect_response(
-                lambda r: "default.aspx" in r.url.lower() and r.request.method == "POST",
-                timeout=25000,
-            ) as resp_info:
-                login_btn.click()
-
-            login_res = resp_info.value
-            login_text = login_res.text()
-            log(f"Camoufox POST login: HTTP {login_res.status} ({time.time() - t0:.1f}s)")
-            page.wait_for_timeout(800)
-
-            if login_res.headers.get("cf-mitigated") or login_res.status in (403, 503):
-                raise RuntimeError(
-                    f"CLOUDFLARE_BLOCK:Camoufox login POST blocked (HTTP {login_res.status}, ray: {login_res.headers.get('cf-ray', 'n/a')})"
-                )
-
-            if "pageRedirect||" not in login_text and "default.aspx" in page.url.lower():
+        login_res = resp_info.value
+        log(f"OLT login submission HTTP {login_res.status}")
+        if login_res.headers.get("cf-mitigated") or login_res.status in (403, 503):
+            raise RuntimeError("CLOUDFLARE_BLOCK:Verification required")
+        if login_res.status >= 400:
+            raise RuntimeError("OLT login unavailable")
+        # The login page can navigate before the AJAX response body is available.
+        # Wait for the destination instead of reading a discarded response.
+        try:
+            page.wait_for_url(ATTENDANCE_URL + "**", timeout=10000, wait_until="domcontentloaded")
+        except BrowserTimeout:
+            if page.get_by_text(re.compile("invalid (username|password|credentials)", re.I)).first.is_visible():
                 raise ValueError("INVALID_CREDS")
+            raise
+        page.locator('input[name="__VIEWSTATE"]').first.wait_for(state="attached")
+        att_html = page.content()
+        state = parse_full_form(att_html)
+        subject_options = get_subject_options(att_html)
 
-            att_res = page.goto(ATTENDANCE_URL, wait_until="domcontentloaded")
-            wait_if_cloudflare(page, 8)
-            att_html = page.content()
+        if state.get(PROGRAM_DROPDOWN) != OLT_PROGRAM:
+            html = dropdown_postback_browser(page, state, PROGRAM_DROPDOWN, OLT_PROGRAM)
+            opts = get_subject_options(html)
+            if opts:
+                subject_options = opts
 
-            if att_res and (att_res.headers.get("cf-mitigated") or att_res.status in (403, 503)):
-                raise RuntimeError(f"CLOUDFLARE_BLOCK:Attendance page blocked (HTTP {att_res.status})")
+        if state.get(TERM_DROPDOWN) != resolved_term:
+            html = dropdown_postback_browser(page, state, TERM_DROPDOWN, resolved_term)
+            opts = get_subject_options(html)
+            if opts:
+                subject_options = opts
 
-            state = parse_full_form(att_html)
-            subject_options = get_subject_options(att_html)
+        results = {}
+        for subject in subjects:
+            resolved_val, matched = resolve_subject_value(subject, subject_options)
+            candidates = (
+                [str(resolved_val)]
+                if matched
+                else list(dict.fromkeys([str(resolved_val), str(resolved_val).strip(), str(resolved_val).strip() + " "]))
+            )
+            attendance_data = None
+            for candidate in candidates:
+                dropdown_postback_browser(page, state, SUBJECT_DROPDOWN, candidate)
+                section_html = dropdown_postback_browser(page, state, SECTION_DROPDOWN, clean_section)
+                attendance_data = extract_attendance(section_html, username)
+                if attendance_data is not None:
+                    break
+            results[subject] = attendance_data if attendance_data is not None else not_started_result()
 
-            if state.get(PROGRAM_DROPDOWN) != OLT_PROGRAM:
-                html = dropdown_postback_browser(page, state, PROGRAM_DROPDOWN, OLT_PROGRAM)
-                opts = get_subject_options(html)
-                if opts:
-                    subject_options = opts
+        log(f"Browser SUCCESS in {time.time() - t0:.1f}s")
+        return {"success": True, "results": results, "section": clean_section, "term": resolved_term}
 
-            if state.get(TERM_DROPDOWN) != resolved_term:
-                html = dropdown_postback_browser(page, state, TERM_DROPDOWN, resolved_term)
-                opts = get_subject_options(html)
-                if opts:
-                    subject_options = opts
-
-            results = {}
-            for subject in subjects:
-                resolved_val, matched = resolve_subject_value(subject, subject_options)
-                candidates = (
-                    [str(resolved_val)]
-                    if matched
-                    else list(dict.fromkeys([str(resolved_val), str(resolved_val).strip(), str(resolved_val).strip() + " "]))
-                )
-                attendance_data = None
-                for candidate in candidates:
-                    dropdown_postback_browser(page, state, SUBJECT_DROPDOWN, candidate)
-                    section_html = dropdown_postback_browser(page, state, SECTION_DROPDOWN, clean_section)
-                    attendance_data = extract_attendance(section_html, username)
-                    if attendance_data is not None:
-                        break
-                results[subject] = attendance_data if attendance_data is not None else not_started_result()
-
-            log(f"Camoufox SUCCESS in {time.time() - t0:.1f}s")
-            return {"success": True, "results": results, "section": clean_section, "term": resolved_term}
-    finally:
-        gc.collect()
 
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health():
-    return {"ok": True, "service": "olt-camoufox-relay"}
+    return {"ok": True, "service": "olt-camoufox-relay", "version": 2}
 
 
 @app.post("/api/olt-fetch")
@@ -526,36 +520,32 @@ def olt_fetch(payload: FetchRequest, x_relay_secret: str = Header(default="")):
 
     username = payload.username.strip()
 
-    # 1. Try ultra-fast, low-RAM curl_cffi first (no lock needed)
+    args = (username, payload.password, payload.section, payload.term)
     try:
-        data = scrape_olt_curl(username, payload.password, payload.section, payload.term)
+        try:
+            data = scrape_olt_curl(*args)
+        except DynamicLogin:
+            # Only switch before a login is submitted. Never resubmit a user's credentials.
+            if not browser_lock.acquire(timeout=5):
+                return JSONResponse(status_code=429, content={
+                    "code": "SERVER_BUSY", "error": "Attendance service is busy. Please try again shortly."
+                })
+            try:
+                data = scrape_olt_browser(*args)
+            finally:
+                browser_lock.release()
         return JSONResponse(status_code=200, content=data)
-    except ValueError as err:
-        if str(err) == "INVALID_CREDS":
-            return JSONResponse(status_code=400, content={"code": "INVALID_CREDS", "error": "Invalid OLT Credentials"})
-        return JSONResponse(status_code=400, content={"error": str(err)})
-    except Exception as fast_err:
-        log(f"curl_cffi failed ({fast_err}), falling back to Camoufox...")
-
-    # 2. Fall back to low-RAM headless Camoufox (serialized to stay under 512 MB RAM)
-    if not browser_lock.acquire(blocking=True, timeout=60):
-        return JSONResponse(
-            status_code=429,
-            content={"code": "SERVER_BUSY", "error": "Relay is busy with another student. Try again in 20 seconds."},
-        )
-    try:
-        data = scrape_olt_camoufox(username, payload.password, payload.section, payload.term)
-        return JSONResponse(status_code=200, content=data)
-    except ValueError as err:
-        if str(err) == "INVALID_CREDS":
-            return JSONResponse(status_code=400, content={"code": "INVALID_CREDS", "error": "Invalid OLT Credentials"})
-        return JSONResponse(status_code=400, content={"error": str(err)})
-    except RuntimeError as err:
-        msg = str(err)
-        if msg.startswith("CLOUDFLARE_BLOCK:"):
-            return JSONResponse(status_code=502, content={"code": "CLOUDFLARE_BLOCK", "error": msg.split(":", 1)[1]})
-        return JSONResponse(status_code=502, content={"code": "RELAY_ERROR", "error": msg})
     except Exception as err:
-        return JSONResponse(status_code=500, content={"code": "RELAY_ERROR", "error": str(err)})
-    finally:
-        browser_lock.release()
+        # Do not log form values, session cookies, or browser exception payloads.
+        log(f"Attendance request failed ({type(err).__name__})")
+        if isinstance(err, ValueError) and str(err) == "INVALID_CREDS":
+            return JSONResponse(status_code=400, content={"code": "INVALID_CREDS", "error": "Invalid OLT Credentials"})
+        code = "RELAY_ERROR"
+        message = "OLT could not load the attendance form. Try opening attendance in OLT."
+        if str(err).startswith("CLOUDFLARE_BLOCK:"):
+            code = "CLOUDFLARE_BLOCK"
+            message = "OLT requires interactive verification. Open the OLT portal to view attendance."
+        elif isinstance(err, BrowserTimeout):
+            code = "OLT_TIMEOUT"
+            message = "OLT took too long to load. Please try again later or open OLT directly."
+        return JSONResponse(status_code=502, content={"code": code, "error": message})

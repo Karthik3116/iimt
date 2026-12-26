@@ -1,28 +1,45 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { ClipboardCheck, AlertCircle, RefreshCw, ChevronUp, ChevronDown } from 'lucide-react';
 import CredentialForm from './CredentialForm';
 import { trackEvent } from './config';
 
-const TERM_SUBJECTS = {
-  'Term-I': [
-    'Business Statistics',
-    'Financial Reporting and Analysis',
-    'Managerial Communication',
-    'Managerial Economics',
-    'Marketing Management -I',
-    'Micro Organizational Behaviour'
-  ],
-  'Term-II': [
-    'Business Ethics',
-    'Corporate Finance',
-    'Information Systems for Managers',
-    'Macro Economics for Managers',
-    'Macro Organizational Behaviour',
-    'Marketing Management-II',
-    'Operations Research for Managers',
-    'The Entrepreneurial Manager'
-  ]
-};
+function AttendanceError({ message }) {
+  if (!message) return null;
+  return (
+    <div role="alert" style={{
+      background: '#fff1f0', color: '#93241f', padding: '12px', margin: '12px 0',
+      borderRadius: '8px', display: 'flex', alignItems: 'flex-start', gap: '8px',
+      overflowWrap: 'anywhere', textAlign: 'left', fontSize: '0.9rem'
+    }}>
+      <AlertCircle size={18} style={{ flexShrink: 0 }} />
+      <div>
+        {message}
+        <a href="https://olt.iimtrichy.ac.in/SubjectAttendance" target="_blank"
+          rel="noopener noreferrer" style={{ display: 'block', marginTop: 6, color: 'inherit' }}>
+          Open attendance in OLT
+        </a>
+      </div>
+    </div>
+  );
+}
+
+function AttendanceLoading() {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const start = Date.now();
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <div className="attendance-fetch-progress" role="status">
+      <RefreshCw size={36} color="var(--accent-gold)" className="spinning" />
+      <div className="fetch-progress-message">
+        Waiting for attendance from OLT…
+        <div aria-live="off">{seconds}s elapsed</div>
+      </div>
+    </div>
+  );
+}
 
 function AttendanceTab({
   hasOltCreds,
@@ -43,52 +60,7 @@ function AttendanceTab({
   setSettingsSectionDraft,
   setShowSettingsModal
 }) {
-  const [simProgress, setSimProgress] = useState({
-    pct: 0,
-    step: 0,
-    total: 10,
-    message: 'Connecting to OLT portal…'
-  });
-
-  useEffect(() => {
-    if (!isFetchingAttendance) {
-      setSimProgress({
-        pct: 0,
-        step: 0,
-        total: (TERM_SUBJECTS[term] || TERM_SUBJECTS['Term-II']).length + 2,
-        message: 'Connecting to OLT portal…'
-      });
-      return;
-    }
-
-    const subjects = TERM_SUBJECTS[term] || TERM_SUBJECTS['Term-II'];
-    const stages = [
-      'Connecting to OLT portal…',
-      'Authenticating your session…',
-      ...subjects.map((sub) => `Fetching ${sub}…`),
-      'Finalizing attendance summary…'
-    ];
-    const total = stages.length;
-    const startedAt = Date.now();
-
-    setSimProgress({ pct: 3, step: 0, total, message: stages[0] });
-
-    const intervalId = setInterval(() => {
-      const elapsedSec = (Date.now() - startedAt) / 1000;
-      // Smooth asymptotic curve: fast start, steady climb, slows gently near 95%
-      const pct = Math.min(95, Math.max(3, Math.round(95 * (1 - Math.exp(-elapsedSec / 14)))));
-      const step = Math.min(total - 1, Math.floor((pct / 95) * total));
-
-      let message = stages[step];
-      if (elapsedSec > 35 && pct >= 90) {
-        message = 'Waking up sync server & verifying OLT session…';
-      }
-
-      setSimProgress({ pct, step, total, message });
-    }, 250);
-
-    return () => clearInterval(intervalId);
-  }, [isFetchingAttendance, term]);
+  const errorNotice = <AttendanceError message={attendanceError} />;
 
   if (!hasOltCreds || showCredsForm) {
     return (
@@ -119,6 +91,7 @@ function AttendanceTab({
         />
 
         <h3>View Your Attendance</h3>
+        {errorNotice}
 
         <p>
           Sync your live attendance directly from the OLT portal.
@@ -179,48 +152,7 @@ function AttendanceTab({
     );
   }
 
-  if (isFetchingAttendance) {
-    const { pct, step, total, message } = simProgress;
-
-    return (
-      <div className="attendance-fetch-progress">
-        <div
-          className="fetch-progress-ring"
-          style={{ '--pct': pct }}
-        >
-          <span className="fetch-progress-ring-label">
-            {pct}%
-          </span>
-        </div>
-
-        <div className="fetch-progress-message">
-          {message}
-        </div>
-
-        <div className="fetch-progress-bar-track">
-          <div
-            className="fetch-progress-bar-fill"
-            style={{ width: `${pct}%`, transition: 'width 0.25s linear' }}
-          />
-        </div>
-
-        <div className="fetch-progress-steps">
-          {Array.from({ length: total }).map(
-            (_, i) => (
-              <span
-                key={i}
-                className={`fetch-progress-dot ${
-                  i < step ? 'done' : ''
-                } ${
-                  i === step ? 'current' : ''
-                }`}
-              />
-            )
-          )}
-        </div>
-      </div>
-    );
-  }
+  if (isFetchingAttendance) return <AttendanceLoading />;
 
   let overallAttended = 0;
   let overallTotal = 0;
@@ -256,6 +188,7 @@ function AttendanceTab({
     return (
       <div className="attendance-container">
         <div className="creds-card mismatch-card">
+          {errorNotice}
           <AlertCircle
             size={40}
             color="var(--accent-gold)"
@@ -408,38 +341,11 @@ function AttendanceTab({
         </div>
       </div>
 
+      {errorNotice}
       {attendanceError && (
-        <div
-          style={{
-            background: '#fff1f0',
-            color: '#d32f2f',
-            padding: '12px',
-            borderRadius: '8px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px'
-          }}
-        >
-          <AlertCircle size={18} />
-
-          {attendanceError}
-
-          <button
-            onClick={() =>
-              setShowCredsForm(true)
-            }
-            style={{
-              marginLeft: 'auto',
-              background: 'none',
-              border: 'none',
-              color: '#d32f2f',
-              textDecoration: 'underline',
-              cursor: 'pointer'
-            }}
-          >
-            Update Credentials
-          </button>
-        </div>
+        <button className="btn-cancel" onClick={() => setShowCredsForm(true)}>
+          Update Credentials
+        </button>
       )}
 
       <div className="attendance-summary-card">
