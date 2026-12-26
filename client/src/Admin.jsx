@@ -1,9 +1,23 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+
+const getEnv = (viteKey, craKey, fallback) => {
+    try {
+        if (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env[viteKey]) {
+            return import.meta.env[viteKey];
+        }
+    } catch { /* ignore */ }
+    try {
+        if (typeof process !== 'undefined' && process.env && process.env[craKey]) {
+            return process.env[craKey];
+        }
+    } catch { /* ignore */ }
+    return fallback;
+};
 
 const BACKEND_CANDIDATES = [
-    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_PRIMARY_API_URL) || 'https://iimt-7iy6.onrender.com',
-    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SECONDARY_API_URL) || 'https://iimt-yfro.onrender.com'
-].map(u => u.replace(/\/+$/, ''));
+    getEnv('VITE_PRIMARY_API_URL', 'REACT_APP_PRIMARY_API_URL', 'https://iimt-7iy6.onrender.com'),
+    getEnv('VITE_SECONDARY_API_URL', 'REACT_APP_SECONDARY_API_URL', 'https://iimt-yfro.onrender.com')
+].map(u => String(u).replace(/\/+$/, ''));
 
 async function postWithFailover(path, body, preferredBaseRef) {
     const order = preferredBaseRef.current
@@ -11,10 +25,11 @@ async function postWithFailover(path, body, preferredBaseRef) {
         : [...BACKEND_CANDIDATES];
 
     let lastError = null;
+
     for (const base of order) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 14000);
         try {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 12000);
             const res = await fetch(`${base}${path}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -33,11 +48,11 @@ async function postWithFailover(path, body, preferredBaseRef) {
             try {
                 data = JSON.parse(text);
             } catch {
-                lastError = new Error(`Non-JSON response from ${base} (HTTP ${res.status})`);
+                lastError = new Error(`Invalid response from ${base} (HTTP ${res.status})`);
                 continue;
             }
 
-            // Auth errors (401/403) should not trigger failover to the other server
+            // Do not fail over on auth failures (wrong password)
             if (res.status === 401 || res.status === 403) {
                 preferredBaseRef.current = base;
                 const err = new Error(data?.error || 'Unauthorized');
@@ -46,34 +61,22 @@ async function postWithFailover(path, body, preferredBaseRef) {
             }
 
             if (res.status >= 500) {
-                lastError = new Error(data?.error || `Server error ${res.status} on ${base}`);
+                lastError = new Error(data?.error || `HTTP ${res.status} on ${base}`);
                 continue;
             }
 
             preferredBaseRef.current = base;
             return { data, base, status: res.status };
         } catch (err) {
+            clearTimeout(timer);
             if (err.status === 401 || err.status === 403) throw err;
-            lastError = err;
+            lastError = err.name === 'AbortError'
+                ? new Error(`Timed out connecting to ${base}`)
+                : err;
         }
     }
-    throw lastError || new Error('All backend servers are unreachable.');
-}
 
-function StatusBadge({ status }) {
-    const map = {
-        active: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
-        standby: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
-        suspended: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
-        offline: 'bg-red-500/20 text-red-300 border-red-500/40',
-        unknown: 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-    };
-    const cls = map[status] || map.unknown;
-    return (
-        <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold uppercase tracking-wide border ${cls}`}>
-            {status}
-        </span>
-    );
+    throw lastError || new Error('All backend servers are unreachable.');
 }
 
 function getNodeState(role, activeRole, healthObj) {
@@ -84,7 +87,7 @@ function getNodeState(role, activeRole, healthObj) {
     return 'unknown';
 }
 
-function formatTime(iso) {
+function formatIST(iso) {
     if (!iso) return '—';
     try {
         return new Date(iso).toLocaleString('en-IN', {
@@ -97,9 +100,748 @@ function formatTime(iso) {
             hour12: true
         }) + ' IST';
     } catch {
-        return iso;
+        return String(iso);
     }
 }
+
+function formatShortDate(iso) {
+    if (!iso) return '—';
+    try {
+        return new Date(iso).toLocaleString('en-IN', {
+            timeZone: 'Asia/Kolkata',
+            day: '2-digit',
+            month: 'short',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: true
+        });
+    } catch {
+        return String(iso);
+    }
+}
+
+function mheStatusVariant(status) {
+    const key = String(status || '').toUpperCase().replace(/[_\s-]/g, '');
+    if (['SUBMITTED', 'COMPLETE', 'COMPLETED', 'GRADED', 'DONE'].includes(key)) return 'active';
+    if (['INPROGRESS', 'STARTED', 'OPEN'].includes(key)) return 'standby';
+    if (['OVERDUE', 'LATE', 'PASTDUE', 'MISSED'].includes(key)) return 'suspended';
+    return 'unknown';
+}
+
+function StatusPill({ status, label }) {
+    const text = label || status || 'unknown';
+    return (
+        <span className={`adm-pill adm-pill-${status || 'unknown'}`}>
+            <span className="adm-dot" />
+            {text}
+        </span>
+    );
+}
+
+const ADMIN_CSS = `
+.adm-root, .adm-root * {
+    box-sizing: border-box;
+}
+.adm-root {
+    --bg: #070b14;
+    --bg-elevated: #0f1626;
+    --bg-card: #121b2e;
+    --bg-card-hover: #17223a;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.24);
+    --text: #f1f5f9;
+    --text-muted: #94a3b8;
+    --text-dim: #64748b;
+    --accent: #6366f1;
+    --accent-hover: #818cf8;
+    --green: #10b981;
+    --green-soft: rgba(16, 185, 129, 0.14);
+    --blue: #38bdf8;
+    --blue-soft: rgba(56, 189, 248, 0.14);
+    --red: #f43f5e;
+    --red-soft: rgba(244, 63, 94, 0.14);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.14);
+    --radius: 14px;
+    --radius-sm: 9px;
+    --shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+
+    min-height: 100vh;
+    background:
+        radial-gradient(circle at 12% 0%, rgba(99, 102, 241, 0.14), transparent 36%),
+        radial-gradient(circle at 88% 8%, rgba(16, 185, 129, 0.10), transparent 32%),
+        var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+}
+
+/* Login Screen */
+.adm-login-wrap {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+}
+.adm-login-card {
+    width: 100%;
+    max-width: 400px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    border-radius: 18px;
+    padding: 28px;
+    box-shadow: var(--shadow);
+}
+.adm-login-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent-hover);
+    background: rgba(99, 102, 241, 0.15);
+    border: 1px solid rgba(99, 102, 241, 0.35);
+    padding: 4px 10px;
+    border-radius: 999px;
+    margin-bottom: 14px;
+}
+.adm-login-title {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 700;
+    color: #fff;
+}
+.adm-login-sub {
+    margin: 6px 0 20px;
+    font-size: 13px;
+    color: var(--text-muted);
+}
+
+/* Inputs & Buttons */
+.adm-input {
+    width: 100%;
+    background: #090e1a;
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    border-radius: var(--radius-sm);
+    padding: 10px 13px;
+    font-size: 13.5px;
+    outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s;
+}
+.adm-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.22);
+}
+.adm-select {
+    background: #090e1a;
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    border-radius: var(--radius-sm);
+    padding: 9px 12px;
+    font-size: 13px;
+    outline: none;
+}
+.adm-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    padding: 8px 14px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+}
+.adm-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+.adm-btn-primary {
+    background: var(--accent);
+    color: #fff;
+}
+.adm-btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+}
+.adm-btn-ghost {
+    background: rgba(148, 163, 184, 0.1);
+    color: var(--text);
+    border-color: var(--border);
+}
+.adm-btn-ghost:hover:not(:disabled) {
+    background: rgba(148, 163, 184, 0.18);
+}
+.adm-btn-danger {
+    background: var(--red-soft);
+    color: #fda4af;
+    border-color: rgba(244, 63, 94, 0.32);
+}
+.adm-btn-danger:hover:not(:disabled) {
+    background: rgba(244, 63, 94, 0.25);
+}
+.adm-btn-block {
+    width: 100%;
+    padding: 11px 16px;
+    font-size: 14px;
+}
+
+/* Header & Tabs */
+.adm-header {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(10, 15, 28, 0.86);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+}
+.adm-container {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 0 20px;
+}
+.adm-header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 14px 0 10px;
+}
+.adm-brand {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+.adm-brand h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: #fff;
+}
+.adm-conn-meta {
+    font-size: 12px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.adm-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.adm-conn-url {
+    color: #34d399;
+    font-weight: 600;
+}
+.adm-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.adm-tabs {
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+.adm-tabs::-webkit-scrollbar { display: none; }
+.adm-tab {
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 10px 15px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: color 0.15s, border-color 0.15s;
+}
+.adm-tab:hover {
+    color: #e2e8f0;
+}
+.adm-tab-active {
+    color: #fff;
+    border-bottom-color: var(--accent);
+}
+.adm-tab-count {
+    margin-left: 6px;
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.15);
+    color: var(--text-muted);
+}
+.adm-tab-active .adm-tab-count {
+    background: rgba(99, 102, 241, 0.28);
+    color: #c7d2fe;
+}
+
+/* Main Layout */
+.adm-main {
+    padding: 24px 0 48px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+}
+.adm-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+.adm-section-head h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    color: #fff;
+}
+.adm-section-sub {
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+.adm-label-cap {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-muted);
+    margin: 0 0 10px;
+}
+
+/* Alerts */
+.adm-alert {
+    padding: 11px 14px;
+    border-radius: var(--radius-sm);
+    font-size: 12.5px;
+    border: 1px solid;
+}
+.adm-alert-error {
+    background: var(--red-soft);
+    border-color: rgba(244, 63, 94, 0.35);
+    color: #fecdd3;
+}
+.adm-alert-info {
+    background: rgba(99, 102, 241, 0.14);
+    border-color: rgba(99, 102, 241, 0.35);
+    color: #c7d2fe;
+}
+
+/* Status Pills */
+.adm-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    border: 1px solid transparent;
+    white-space: nowrap;
+}
+.adm-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+}
+.adm-pill-active {
+    background: var(--green-soft);
+    color: #34d399;
+    border-color: rgba(16, 185, 129, 0.35);
+}
+.adm-pill-active .adm-dot {
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.25);
+    animation: adm-pulse 1.8s infinite;
+}
+.adm-pill-standby {
+    background: var(--blue-soft);
+    color: #7dd3fc;
+    border-color: rgba(56, 189, 248, 0.35);
+}
+.adm-pill-suspended, .adm-pill-offline {
+    background: var(--red-soft);
+    color: #fda4af;
+    border-color: rgba(244, 63, 94, 0.35);
+}
+.adm-pill-unknown {
+    background: var(--amber-soft);
+    color: #fcd34d;
+    border-color: rgba(245, 158, 11, 0.35);
+}
+@keyframes adm-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.55; transform: scale(1.25); }
+}
+
+/* Flow Pipeline */
+.adm-flow-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+}
+.adm-flow-chain {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.adm-flow-node {
+    padding: 6px 11px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    background: rgba(148, 163, 184, 0.1);
+    border: 1px solid var(--border);
+    color: var(--text);
+}
+.adm-flow-node-ok {
+    background: var(--green-soft);
+    border-color: rgba(16, 185, 129, 0.38);
+    color: #6ee7b7;
+}
+.adm-flow-node-warn {
+    background: var(--amber-soft);
+    border-color: rgba(245, 158, 11, 0.38);
+    color: #fcd34d;
+}
+.adm-flow-node-err {
+    background: var(--red-soft);
+    border-color: rgba(244, 63, 94, 0.38);
+    color: #fda4af;
+}
+.adm-flow-arrow {
+    color: var(--text-dim);
+    font-weight: 700;
+}
+
+/* Grids & Cards */
+.adm-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+}
+.adm-grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+}
+@media (max-width: 900px) {
+    .adm-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+    .adm-grid-2 { grid-template-columns: 1fr; }
+    .adm-container { padding: 0 14px; }
+}
+.adm-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px;
+}
+.adm-node-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    transition: border-color 0.15s;
+}
+.adm-node-card-active {
+    background: linear-gradient(180deg, rgba(16, 185, 129, 0.08), var(--bg-card) 65%);
+    border-color: rgba(16, 185, 129, 0.42);
+}
+.adm-node-card-down {
+    background: linear-gradient(180deg, rgba(244, 63, 94, 0.08), var(--bg-card) 65%);
+    border-color: rgba(244, 63, 94, 0.34);
+}
+.adm-node-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+.adm-node-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.adm-node-title {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: #fff;
+    text-transform: capitalize;
+}
+.adm-serving-tag {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: rgba(99, 102, 241, 0.2);
+    color: #c7d2fe;
+    border: 1px solid rgba(99, 102, 241, 0.35);
+}
+.adm-node-url {
+    font-size: 12px;
+    color: var(--text-muted);
+    word-break: break-all;
+}
+.adm-metrics-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--text-muted);
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+}
+.adm-metrics-row strong {
+    color: var(--text);
+}
+.adm-node-err {
+    font-size: 12px;
+    color: #fda4af;
+    background: var(--red-soft);
+    border: 1px solid rgba(244, 63, 94, 0.25);
+    border-radius: 8px;
+    padding: 7px 10px;
+}
+
+/* KPI Cards */
+.adm-kpi-label {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+.adm-kpi-val {
+    font-size: 26px;
+    font-weight: 800;
+    color: #fff;
+    margin-top: 4px;
+    letter-spacing: -0.02em;
+}
+.adm-kpi-sub {
+    font-size: 11.5px;
+    color: var(--text-dim);
+    margin-top: 2px;
+}
+
+/* Horizontal Bar Lists */
+.adm-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 12px;
+}
+.adm-bar-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.adm-bar-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+.adm-bar-meta strong {
+    color: var(--text);
+}
+.adm-bar-track {
+    height: 7px;
+    background: rgba(148, 163, 184, 0.12);
+    border-radius: 999px;
+    overflow: hidden;
+}
+.adm-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), #38bdf8);
+}
+.adm-bar-fill-green {
+    background: linear-gradient(90deg, #10b981, #34d399);
+}
+
+/* Tables */
+.adm-table-wrap {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+}
+.adm-table-scroll {
+    overflow-x: auto;
+}
+.adm-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    text-align: left;
+}
+.adm-table thead th {
+    background: rgba(15, 23, 42, 0.85);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+}
+.adm-table tbody td {
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text);
+    vertical-align: middle;
+}
+.adm-table tbody tr:last-child td {
+    border-bottom: none;
+}
+.adm-table tbody tr:hover {
+    background: rgba(148, 163, 184, 0.05);
+}
+.adm-user-cell {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.adm-avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: rgba(99, 102, 241, 0.25);
+    color: #c7d2fe;
+    font-size: 12px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    overflow: hidden;
+}
+.adm-avatar img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+.adm-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+.adm-search {
+    max-width: 340px;
+    flex: 1 1 220px;
+}
+.adm-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
+}
+
+/* Modal / User Inspector */
+.adm-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.72);
+    backdrop-filter: blur(4px);
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+.adm-modal {
+    width: 100%;
+    max-width: 680px;
+    max-height: 86vh;
+    overflow-y: auto;
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    border-radius: 16px;
+    padding: 20px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+.adm-event-list {
+    max-height: 320px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: #0a101e;
+}
+.adm-event-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+}
+.adm-event-item:last-child { border-bottom: none; }
+
+/* Feedback Cards */
+.adm-feedback-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.adm-feedback-msg {
+    margin: 10px 0 0;
+    font-size: 13.5px;
+    color: #e2e8f0;
+    white-space: pre-wrap;
+}
+.adm-chip {
+    display: inline-block;
+    font-size: 11.5px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: rgba(99, 102, 241, 0.16);
+    color: #c7d2fe;
+    border: 1px solid rgba(99, 102, 241, 0.3);
+    margin: 3px 6px 3px 0;
+}
+.adm-empty {
+    padding: 24px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--text-muted);
+}
+`;
 
 export default function Admin() {
     const [password, setPassword] = useState(() => sessionStorage.getItem('iimt_admin_pw') || '');
@@ -111,16 +853,29 @@ export default function Admin() {
     const [activeTab, setActiveTab] = useState('routing');
     const [connectedBase, setConnectedBase] = useState('');
 
+    // Live Routing State
     const [routing, setRouting] = useState(null);
     const [routingLoading, setRoutingLoading] = useState(false);
     const [routingError, setRoutingError] = useState('');
     const [autoRefresh, setAutoRefresh] = useState(true);
 
+    // Core Admin Data & Insights
     const [adminData, setAdminData] = useState(null);
+    const [insights, setInsights] = useState(null);
+    const [insightsLoading, setInsightsLoading] = useState(false);
+    const [insightsDays, setInsightsDays] = useState(30);
+
+    // Users & Inspector
     const [userSearch, setUserSearch] = useState('');
+    const [userSectionFilter, setUserSectionFilter] = useState('ALL');
+    const [userOltOnly, setUserOltOnly] = useState(false);
     const [selectedUser, setSelectedUser] = useState(null);
     const [userDetailsLoading, setUserDetailsLoading] = useState(false);
 
+    // Feedback
+    const [feedbackSearch, setFeedbackSearch] = useState('');
+
+    // MHE Watcher
     const [mheStatus, setMheStatus] = useState(null);
     const [mheMessage, setMheMessage] = useState('');
     const [mheBusy, setMheBusy] = useState(false);
@@ -141,6 +896,7 @@ export default function Admin() {
                 setAuthed(false);
                 sessionStorage.removeItem('iimt_admin_pw');
             }
+            throw err;
         } finally {
             setRoutingLoading(false);
         }
@@ -155,12 +911,22 @@ export default function Admin() {
 
     const fetchMheStatus = useCallback(async (pw) => {
         if (!pw) return;
+        const { data, base } = await postWithFailover('/api/admin/mhe-watch/status', { password: pw }, preferredBaseRef);
+        setMheStatus(data);
+        setConnectedBase(base);
+    }, []);
+
+    const fetchInsights = useCallback(async (pw, days = 30) => {
+        if (!pw) return;
+        setInsightsLoading(true);
         try {
-            const { data, base } = await postWithFailover('/api/admin/mhe-watch/status', { password: pw }, preferredBaseRef);
-            setMheStatus(data);
+            const { data, base } = await postWithFailover('/api/admin/insights', { password: pw, days }, preferredBaseRef);
+            setInsights(data);
             setConnectedBase(base);
         } catch (err) {
-            setMheMessage(`Error: ${err.message}`);
+            console.error('Insights error:', err);
+        } finally {
+            setInsightsLoading(false);
         }
     }, []);
 
@@ -168,16 +934,16 @@ export default function Admin() {
         setLoading(true);
         setAuthError('');
         try {
+            await fetchRouting(pw);
             await Promise.all([
-                fetchRouting(pw),
                 fetchAdminData(pw),
-                fetchMheStatus(pw)
+                fetchMheStatus(pw).catch(() => {})
             ]);
             sessionStorage.setItem('iimt_admin_pw', pw);
             setPassword(pw);
             setAuthed(true);
         } catch (err) {
-            setAuthError(err.message || 'Login failed');
+            setAuthError(err.message || 'Authentication failed');
             setAuthed(false);
         } finally {
             setLoading(false);
@@ -193,7 +959,9 @@ export default function Admin() {
 
     useEffect(() => {
         if (!authed || !autoRefresh || activeTab !== 'routing') return;
-        const id = setInterval(() => fetchRouting(password), 30000);
+        const id = setInterval(() => {
+            fetchRouting(password).catch(() => {});
+        }, 30000);
         return () => clearInterval(id);
     }, [authed, autoRefresh, activeTab, password, fetchRouting]);
 
@@ -211,6 +979,8 @@ export default function Admin() {
         setRouting(null);
         setAdminData(null);
         setMheStatus(null);
+        setInsights(null);
+        setSelectedUser(null);
     };
 
     const handleInspectUser = async (email) => {
@@ -225,13 +995,13 @@ export default function Admin() {
         }
     };
 
-    const handleMheAction = async (endpoint, label) => {
+    const handleMheAction = async (endpoint, payload, label) => {
         setMheBusy(true);
         setMheMessage('');
         try {
-            const { data } = await postWithFailover(endpoint, { password }, preferredBaseRef);
-            setMheMessage(data.message || `${label} succeeded.`);
-            await fetchMheStatus(password);
+            const { data } = await postWithFailover(endpoint, { password, ...payload }, preferredBaseRef);
+            setMheMessage(data.message || `${label} completed successfully.`);
+            await fetchMheStatus(password).catch(() => {});
         } catch (err) {
             setMheMessage(`Error: ${err.message}`);
         } finally {
@@ -239,49 +1009,71 @@ export default function Admin() {
         }
     };
 
+    const filteredUsers = useMemo(() => {
+        const q = userSearch.trim().toLowerCase();
+        return (adminData?.users || []).filter(u => {
+            if (userSectionFilter !== 'ALL' && u.defaultSection !== userSectionFilter) return false;
+            if (userOltOnly && !u.oltUsername) return false;
+            if (!q) return true;
+            return (u.name || '').toLowerCase().includes(q) || (u.email || '').toLowerCase().includes(q);
+        });
+    }, [adminData, userSearch, userSectionFilter, userOltOnly]);
+
+    const filteredFeedbacks = useMemo(() => {
+        const q = feedbackSearch.trim().toLowerCase();
+        return (adminData?.feedbacks || []).filter(fb => {
+            if (!q) return true;
+            return (
+                (fb.userName || '').toLowerCase().includes(q) ||
+                (fb.userEmail || '').toLowerCase().includes(q) ||
+                (fb.message || '').toLowerCase().includes(q)
+            );
+        });
+    }, [adminData, feedbackSearch]);
+
+    const insightsSummary = useMemo(() => {
+        if (!insights) return null;
+        const totalHits = (insights.traffic || []).reduce((s, r) => s + (r.hits || 0), 0);
+        const peakHour = (insights.traffic || []).reduce((best, r) => (!best || r.hits > best.hits ? r : best), null);
+        return {
+            uniqueUsers: insights.users?.length || 0,
+            totalEvents: insights.totalInWindow || 0,
+            totalHits,
+            peakHour
+        };
+    }, [insights]);
+
+    // --- LOGIN VIEW ---
     if (!authed) {
         return (
-            <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
-                <form
-                    onSubmit={handleLogin}
-                    className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4"
-                >
-                    <div>
-                        <h1 className="text-xl font-bold text-white">IIMT Admin Control Room</h1>
-                        <p className="text-xs text-slate-400 mt-1">
-                            Auto-failover enabled across Primary &amp; Secondary backends.
+            <div className="adm-root">
+                <style>{ADMIN_CSS}</style>
+                <div className="adm-login-wrap">
+                    <form onSubmit={handleLogin} className="adm-login-card">
+                        <div className="adm-login-badge">Control Room · Auto-Failover</div>
+                        <h1 className="adm-login-title">IIMT Admin Panel</h1>
+                        <p className="adm-login-sub">
+                            Automatically connects to the live Primary or Secondary backend.
                         </p>
-                    </div>
-                    <input
-                        type="password"
-                        value={passwordInput}
-                        onChange={e => setPasswordInput(e.target.value)}
-                        placeholder="Enter admin password"
-                        className="w-full px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-indigo-500"
-                        autoFocus
-                    />
-                    {authError && (
-                        <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5">
-                            {authError}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                            <input
+                                type="password"
+                                className="adm-input"
+                                value={passwordInput}
+                                onChange={e => setPasswordInput(e.target.value)}
+                                placeholder="Enter admin password"
+                                autoFocus
+                            />
+                            {authError && <div className="adm-alert adm-alert-error">{authError}</div>}
+                            <button type="submit" className="adm-btn adm-btn-primary adm-btn-block" disabled={loading}>
+                                {loading ? 'Probing Backends…' : 'Unlock Control Room'}
+                            </button>
                         </div>
-                    )}
-                    <button
-                        type="submit"
-                        disabled={loading}
-                        className="w-full py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-sm font-semibold text-white transition"
-                    >
-                        {loading ? 'Connecting…' : 'Unlock Control Room'}
-                    </button>
-                </form>
+                    </form>
+                </div>
             </div>
         );
     }
-
-    const filteredUsers = (adminData?.users || []).filter(u => {
-        const q = userSearch.trim().toLowerCase();
-        if (!q) return true;
-        return (u.name || '').toLowerCase().includes(q) || (u.email || '').toLowerCase().includes(q);
-    });
 
     const activeBackend = routing?.activeBackend || 'unknown';
     const servingInstance = routing?.servingInstance || 'unknown';
@@ -289,471 +1081,754 @@ export default function Admin() {
     const backendHealth = routing?.backendHealth || {};
     const dockerHealth = routing?.dockerHealth || {};
 
-    return (
-        <div className="min-h-screen bg-slate-950 text-slate-100">
-            <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-20">
-                <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                        <h1 className="text-lg font-bold text-white">IIMT Admin Control Room</h1>
-                        <p className="text-xs text-slate-400">
-                            Connected via{' '}
-                            <span className="text-emerald-400 font-mono">{connectedBase || '—'}</span>
-                            {' '}({servingInstance.toUpperCase()})
-                        </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                        <button
-                            onClick={() => loadAll(password)}
-                            disabled={loading}
-                            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200"
-                        >
-                            {loading ? 'Refreshing…' : 'Refresh All'}
-                        </button>
-                        <button
-                            onClick={handleLogout}
-                            className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 border border-rose-500/30 text-xs font-medium text-rose-300"
-                        >
-                            Logout
-                        </button>
-                    </div>
-                </div>
+    const dauList = adminData?.analytics?.dau || [];
+    const maxDau = Math.max(1, ...dauList.map(d => d.count || 0));
+    const trafficList = adminData?.analytics?.traffic || [];
+    const maxTraffic = Math.max(1, ...trafficList.map(d => d.hits || 0));
+    const totalTraffic7d = trafficList.reduce((s, d) => s + (d.hits || 0), 0);
+    const featureList = adminData?.analytics?.features || [];
+    const maxFeature = Math.max(1, ...featureList.map(f => f.clicks || 0));
+    const interactionList = adminData?.analytics?.interactions || [];
+    const maxInteraction = Math.max(1, ...interactionList.map(i => i.count || 0));
 
-                <div className="max-w-6xl mx-auto px-4 flex gap-1 overflow-x-auto">
-                    {[
-                        { id: 'routing', label: 'Live Routing' },
-                        { id: 'overview', label: 'Overview & Analytics' },
-                        { id: 'users', label: `Users (${adminData?.users?.length || 0})` },
-                        { id: 'feedback', label: `Feedback (${adminData?.feedbacks?.length || 0})` },
-                        { id: 'mhe', label: 'MHE Watcher' }
-                    ].map(tab => (
-                        <button
-                            key={tab.id}
-                            onClick={() => setActiveTab(tab.id)}
-                            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition whitespace-nowrap ${
-                                activeTab === tab.id
-                                    ? 'border-indigo-500 text-white'
-                                    : 'border-transparent text-slate-400 hover:text-slate-200'
-                            }`}
-                        >
-                            {tab.label}
-                        </button>
-                    ))}
+    return (
+        <div className="adm-root">
+            <style>{ADMIN_CSS}</style>
+
+            <header className="adm-header">
+                <div className="adm-container">
+                    <div className="adm-header-top">
+                        <div className="adm-brand">
+                            <h1>IIMT Admin Control Room</h1>
+                            <div className="adm-conn-meta">
+                                <span>Connected via</span>
+                                <span className="adm-mono adm-conn-url">{connectedBase || '—'}</span>
+                                <StatusPill status={servingInstance === 'unknown' ? 'unknown' : 'active'} label={servingInstance} />
+                            </div>
+                        </div>
+
+                        <div className="adm-actions">
+                            <button className="adm-btn adm-btn-ghost" onClick={() => loadAll(password)} disabled={loading}>
+                                {loading ? 'Refreshing…' : '↻ Refresh All'}
+                            </button>
+                            <button className="adm-btn adm-btn-danger" onClick={handleLogout}>
+                                Logout
+                            </button>
+                        </div>
+                    </div>
+
+                    <nav className="adm-tabs">
+                        {[
+                            { id: 'routing', label: 'Live Routing' },
+                            { id: 'overview', label: 'Analytics' },
+                            { id: 'users', label: 'Users', count: adminData?.users?.length },
+                            { id: 'feedback', label: 'Feedback', count: adminData?.feedbacks?.length },
+                            { id: 'mhe', label: 'MHE Watcher', count: mheStatus?.snapshot?.assignments }
+                        ].map(tab => (
+                            <button
+                                key={tab.id}
+                                onClick={() => setActiveTab(tab.id)}
+                                className={`adm-tab ${activeTab === tab.id ? 'adm-tab-active' : ''}`}
+                            >
+                                {tab.label}
+                                {tab.count !== undefined && <span className="adm-tab-count">{tab.count}</span>}
+                            </button>
+                        ))}
+                    </nav>
                 </div>
             </header>
 
-            <main className="max-w-6xl mx-auto px-4 py-6 space-y-6">
-                {/* TAB 1: LIVE ROUTING */}
+            <main className="adm-container adm-main">
+                {/* ==================== TAB 1: LIVE ROUTING ==================== */}
                 {activeTab === 'routing' && (
-                    <div className="space-y-5">
-                        <div className="flex flex-wrap items-center justify-between gap-3">
+                    <>
+                        <div className="adm-section-head">
                             <div>
-                                <h2 className="text-base font-bold text-white">Live Architecture &amp; Failover Status</h2>
-                                <p className="text-xs text-slate-400">
-                                    Last checked: {formatTime(routing?.checkedAt)}
+                                <h2>Live Architecture &amp; Failover Status</h2>
+                                <p className="adm-section-sub">
+                                    Last probed: {formatIST(routing?.checkedAt)}
+                                    {routing?.switchedAt ? ` · Last backend switch: ${formatIST(routing.switchedAt)}` : ''}
                                 </p>
                             </div>
-                            <div className="flex items-center gap-3">
-                                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                            <div className="adm-actions">
+                                <label className="adm-toggle">
                                     <input
                                         type="checkbox"
                                         checked={autoRefresh}
                                         onChange={e => setAutoRefresh(e.target.checked)}
-                                        className="rounded border-slate-700"
                                     />
                                     Auto-refresh (30s)
                                 </label>
                                 <button
-                                    onClick={() => fetchRouting(password)}
+                                    className="adm-btn adm-btn-primary"
+                                    onClick={() => fetchRouting(password).catch(() => {})}
                                     disabled={routingLoading}
-                                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold text-white"
                                 >
                                     {routingLoading ? 'Probing…' : 'Probe Now'}
                                 </button>
                             </div>
                         </div>
 
-                        {routingError && (
-                            <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
-                                {routingError}
-                            </div>
-                        )}
+                        {routingError && <div className="adm-alert adm-alert-error">{routingError}</div>}
 
-                        {/* Active Flow Banner */}
-                        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
-                            <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-                                <span className="px-2.5 py-1 rounded bg-slate-800 text-slate-200">Frontend</span>
-                                <span className="text-slate-500">→</span>
-                                <span className={`px-2.5 py-1 rounded font-semibold ${
+                        {/* Architecture Pipeline */}
+                        <div className="adm-flow-card">
+                            <div className="adm-flow-chain">
+                                <span className="adm-flow-node">Frontend</span>
+                                <span className="adm-flow-arrow">→</span>
+                                <span className={`adm-flow-node adm-mono ${
                                     activeBackend === 'none'
-                                        ? 'bg-rose-500/20 text-rose-300'
-                                        : 'bg-emerald-500/20 text-emerald-300'
+                                        ? 'adm-flow-node-err'
+                                        : activeBackend === 'unknown'
+                                            ? 'adm-flow-node-warn'
+                                            : 'adm-flow-node-ok'
                                 }`}>
                                     Backend: {activeBackend.toUpperCase()}
                                 </span>
-                                <span className="text-slate-500">→</span>
-                                <span className={`px-2.5 py-1 rounded font-semibold ${
-                                    activeDocker === 'none' || activeDocker === 'unknown'
-                                        ? 'bg-amber-500/20 text-amber-300'
-                                        : 'bg-emerald-500/20 text-emerald-300'
+                                <span className="adm-flow-arrow">→</span>
+                                <span className={`adm-flow-node adm-mono ${
+                                    activeDocker === 'none'
+                                        ? 'adm-flow-node-err'
+                                        : activeDocker === 'unknown'
+                                            ? 'adm-flow-node-warn'
+                                            : 'adm-flow-node-ok'
                                 }`}>
                                     Docker Relay: {activeDocker.toUpperCase()}
                                 </span>
-                                <span className="text-slate-500">→</span>
-                                <span className="px-2.5 py-1 rounded bg-indigo-500/20 text-indigo-300">
+                                <span className="adm-flow-arrow">→</span>
+                                <span className="adm-flow-node">
                                     {routing?.olt?.target || 'IIM Trichy OLT'}
                                 </span>
                             </div>
-                            <div className="text-xs text-slate-400">
-                                MongoDB:{' '}
-                                <span className={routing?.mongo?.connected ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                                    {routing?.mongo?.connected ? `Connected (${routing.mongo.dbName})` : 'Disconnected'}
-                                </span>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px' }}>
+                                <span style={{ color: 'var(--text-muted)' }}>MongoDB:</span>
+                                <StatusPill
+                                    status={routing?.mongo?.connected ? 'active' : 'offline'}
+                                    label={routing?.mongo?.connected ? `Connected (${routing.mongo.dbName})` : 'Disconnected'}
+                                />
                             </div>
                         </div>
 
-                        {/* Backend Nodes */}
-                        <section className="space-y-2.5">
-                            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                                API Backends (Render)
-                            </h3>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {/* Render Backends */}
+                        <section>
+                            <h3 className="adm-label-cap">API Backends (Render)</h3>
+                            <div className="adm-grid-2">
                                 {['primary', 'secondary'].map(role => {
                                     const health = backendHealth[role];
                                     const nodeState = getNodeState(role, activeBackend, health);
-                                    const isServing = servingInstance === role;
                                     const isActive = activeBackend === role;
+                                    const isDown = nodeState === 'suspended' || nodeState === 'offline';
+                                    const isServing = servingInstance === role;
+
                                     return (
                                         <div
                                             key={role}
-                                            className={`rounded-2xl p-4 border transition ${
-                                                isActive
-                                                    ? 'bg-emerald-950/20 border-emerald-500/40'
-                                                    : health?.suspended || health?.reachable === false
-                                                        ? 'bg-rose-950/15 border-rose-500/30'
-                                                        : 'bg-slate-900 border-slate-800'
+                                            className={`adm-node-card ${
+                                                isActive ? 'adm-node-card-active' : isDown ? 'adm-node-card-down' : ''
                                             }`}
                                         >
-                                            <div className="flex items-center justify-between gap-2">
-                                                <div className="flex items-center gap-2">
-                                                    <span className="text-sm font-bold capitalize text-white">
-                                                        {role} Backend
-                                                    </span>
-                                                    {isServing && (
-                                                        <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">
-                                                            SERVING THIS PAGE
-                                                        </span>
-                                                    )}
+                                            <div className="adm-node-top">
+                                                <div className="adm-node-title-wrap">
+                                                    <span className="adm-node-title">{role} Backend</span>
+                                                    {isServing && <span className="adm-serving-tag">SERVING THIS PAGE</span>}
                                                 </div>
-                                                <StatusBadge status={nodeState} />
+                                                <StatusPill status={nodeState} />
                                             </div>
-                                            <div className="mt-2 text-xs font-mono text-slate-400 break-all">
-                                                {routing?.backendUrls?.[role] || '—'}
+                                            <div className="adm-node-url adm-mono">
+                                                {routing?.backendUrls?.[role] || 'Not configured'}
                                             </div>
-                                            <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-400">
-                                                <span>HTTP: <b className="text-slate-200">{health?.httpStatus ?? '—'}</b></span>
-                                                <span>Latency: <b className="text-slate-200">{health?.latencyMs != null ? `${health.latencyMs}ms` : '—'}</b></span>
+                                            <div className="adm-metrics-row">
+                                                <span>HTTP: <strong>{health?.httpStatus ?? '—'}</strong></span>
+                                                <span>Latency: <strong>{health?.latencyMs != null ? `${health.latencyMs}ms` : '—'}</strong></span>
+                                                <span>DB Active Ptr: <strong className="adm-mono">{routing?.storedActiveBackend || '—'}</strong></span>
                                             </div>
-                                            {health?.error && (
-                                                <div className="mt-2 text-xs text-rose-300 bg-rose-500/10 rounded-lg px-2.5 py-1.5">
-                                                    {health.error}
-                                                </div>
-                                            )}
+                                            {health?.error && <div className="adm-node-err">{health.error}</div>}
                                         </div>
                                     );
                                 })}
                             </div>
                         </section>
 
-                        {/* Docker Relay Nodes */}
-                        <section className="space-y-2.5">
-                            <div className="flex items-center justify-between">
-                                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                                    OLT Docker Relays
-                                </h3>
-                                <span className="text-xs text-slate-400">
+                        {/* Docker Relays */}
+                        <section>
+                            <div className="adm-section-head" style={{ marginBottom: '10px' }}>
+                                <h3 className="adm-label-cap" style={{ margin: 0 }}>OLT Docker Relays</h3>
+                                <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
                                     Active relay ping:{' '}
-                                    <b className={dockerHealth.reachable ? 'text-emerald-400' : 'text-rose-400'}>
+                                    <strong style={{ color: dockerHealth.reachable ? '#34d399' : '#fda4af' }}>
                                         {dockerHealth.reachable === true
                                             ? `Reachable (${dockerHealth.latencyMs}ms)`
                                             : dockerHealth.reachable === false
                                                 ? `Failed (${dockerHealth.error || 'Unreachable'})`
                                                 : 'Not checked'}
-                                    </b>
-                                </span>
+                                    </strong>
+                                </div>
                             </div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+
+                            <div className="adm-grid-2">
                                 {['primary', 'secondary'].map(role => {
                                     const probe = dockerHealth[role];
-                                    const inferredHealth = probe || (
+                                    const effectiveHealth = probe || (
                                         activeDocker === role
                                             ? { reachable: dockerHealth.reachable, latencyMs: dockerHealth.latencyMs, error: dockerHealth.error }
                                             : { reachable: activeDocker !== 'unknown' && activeDocker !== 'none' ? false : null }
                                     );
-                                    const nodeState = getNodeState(role, activeDocker, inferredHealth);
+                                    const nodeState = getNodeState(role, activeDocker, effectiveHealth);
                                     const isActive = activeDocker === role;
+                                    const isDown = nodeState === 'suspended' || nodeState === 'offline';
+
                                     return (
                                         <div
                                             key={role}
-                                            className={`rounded-2xl p-4 border transition ${
-                                                isActive
-                                                    ? 'bg-emerald-950/20 border-emerald-500/40'
-                                                    : probe?.suspended || probe?.reachable === false
-                                                        ? 'bg-rose-950/15 border-rose-500/30'
-                                                        : 'bg-slate-900 border-slate-800'
+                                            className={`adm-node-card ${
+                                                isActive ? 'adm-node-card-active' : isDown ? 'adm-node-card-down' : ''
                                             }`}
                                         >
-                                            <div className="flex items-center justify-between gap-2">
-                                                <span className="text-sm font-bold capitalize text-white">
-                                                    {role} Docker Relay
-                                                </span>
-                                                <StatusBadge status={nodeState} />
+                                            <div className="adm-node-top">
+                                                <span className="adm-node-title">{role} Docker Relay</span>
+                                                <StatusPill status={nodeState} />
                                             </div>
-                                            <div className="mt-2 text-xs font-mono text-slate-400 break-all">
-                                                {routing?.dockerUrls?.[role] || '—'}
+                                            <div className="adm-node-url adm-mono">
+                                                {routing?.dockerUrls?.[role] || 'Not configured'}
                                             </div>
-                                            <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-400">
-                                                <span>HTTP: <b className="text-slate-200">{probe?.httpStatus ?? '—'}</b></span>
+                                            <div className="adm-metrics-row">
+                                                <span>HTTP: <strong>{probe?.httpStatus ?? '—'}</strong></span>
                                                 <span>
                                                     Latency:{' '}
-                                                    <b className="text-slate-200">
+                                                    <strong>
                                                         {probe?.latencyMs != null
                                                             ? `${probe.latencyMs}ms`
                                                             : (isActive && dockerHealth.latencyMs != null ? `${dockerHealth.latencyMs}ms` : '—')}
-                                                    </b>
+                                                    </strong>
                                                 </span>
                                             </div>
-                                            {probe?.error && (
-                                                <div className="mt-2 text-xs text-rose-300 bg-rose-500/10 rounded-lg px-2.5 py-1.5">
-                                                    {probe.error}
-                                                </div>
-                                            )}
+                                            {probe?.error && <div className="adm-node-err">{probe.error}</div>}
                                         </div>
                                     );
                                 })}
                             </div>
                         </section>
-                    </div>
+                    </>
                 )}
 
-                {/* TAB 2: OVERVIEW & ANALYTICS */}
+                {/* ==================== TAB 2: ANALYTICS ==================== */}
                 {activeTab === 'overview' && (
-                    <div className="space-y-6">
-                        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                            {[
-                                { label: 'Total Users', value: adminData?.users?.length ?? 0 },
-                                { label: 'OLT Saved Users', value: adminData?.analytics?.oltUsersCount ?? 0 },
-                                { label: 'Feedback Entries', value: adminData?.feedbacks?.length ?? 0 },
-                                {
-                                    label: '7d API Hits',
-                                    value: (adminData?.analytics?.traffic || []).reduce((s, d) => s + (d.hits || 0), 0)
-                                }
-                            ].map(card => (
-                                <div key={card.label} className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
-                                    <div className="text-xs text-slate-400">{card.label}</div>
-                                    <div className="text-2xl font-bold text-white mt-1">{card.value}</div>
+                    <>
+                        <div className="adm-grid-4">
+                            <div className="adm-card">
+                                <div className="adm-kpi-label">Registered Users</div>
+                                <div className="adm-kpi-val">{adminData?.users?.length ?? 0}</div>
+                                <div className="adm-kpi-sub">IIM Trichy accounts</div>
+                            </div>
+                            <div className="adm-card">
+                                <div className="adm-kpi-label">OLT Linked Users</div>
+                                <div className="adm-kpi-val">{adminData?.analytics?.oltUsersCount ?? 0}</div>
+                                <div className="adm-kpi-sub">
+                                    {adminData?.users?.length
+                                        ? `${Math.round(((adminData.analytics.oltUsersCount || 0) / adminData.users.length) * 100)}% adoption`
+                                        : '—'}
                                 </div>
-                            ))}
+                            </div>
+                            <div className="adm-card">
+                                <div className="adm-kpi-label">7-Day API Hits</div>
+                                <div className="adm-kpi-val">{totalTraffic7d.toLocaleString()}</div>
+                                <div className="adm-kpi-sub">Non-admin API requests</div>
+                            </div>
+                            <div className="adm-card">
+                                <div className="adm-kpi-label">Feedback Received</div>
+                                <div className="adm-kpi-val">{adminData?.feedbacks?.length ?? 0}</div>
+                                <div className="adm-kpi-sub">Total submissions</div>
+                            </div>
                         </div>
 
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
-                                <h3 className="text-sm font-semibold text-white mb-3">Daily Active Users (7d)</h3>
-                                <div className="space-y-2 text-xs">
-                                    {(adminData?.analytics?.dau || []).map(row => (
-                                        <div key={row.date} className="flex justify-between py-1 border-b border-slate-800/60">
-                                            <span className="font-mono text-slate-400">{row.date}</span>
-                                            <span className="font-semibold text-indigo-300">{row.count} users</span>
-                                        </div>
-                                    ))}
+                        <div className="adm-grid-2">
+                            <div className="adm-card">
+                                <h3 className="adm-label-cap">Daily Active Users (Last 7 Days)</h3>
+                                {dauList.length === 0 ? (
+                                    <div className="adm-empty">No activity recorded yet.</div>
+                                ) : (
+                                    <div className="adm-bars">
+                                        {dauList.map(row => (
+                                            <div key={row.date} className="adm-bar-row">
+                                                <div className="adm-bar-meta">
+                                                    <span className="adm-mono">{row.date}</span>
+                                                    <strong>{row.count} users</strong>
+                                                </div>
+                                                <div className="adm-bar-track">
+                                                    <div
+                                                        className="adm-bar-fill"
+                                                        style={{ width: `${Math.max(4, (row.count / maxDau) * 100)}%` }}
+                                                    />
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="adm-card">
+                                <h3 className="adm-label-cap">API Traffic (Last 7 Days)</h3>
+                                {trafficList.length === 0 ? (
+                                    <div className="adm-empty">No traffic logs yet.</div>
+                                ) : (
+                                    <div className="adm-bars">
+                                        {trafficList.map(row => (
+                                            <div key={row.date} className="adm-bar-row">
+                                                <div className="adm-bar-meta">
+                                                    <span className="adm-mono">{row.date}</span>
+                                                    <strong>{row.hits} hits</strong>
+                                                </div>
+                                                <div className="adm-bar-track">
+                                                    <div
+                                                        className="adm-bar-fill adm-bar-fill-green"
+                                                        style={{ width: `${Math.max(4, (row.hits / maxTraffic) * 100)}%` }}
+                                                    />
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="adm-card">
+                                <h3 className="adm-label-cap">Feature Usage (Tab Clicks)</h3>
+                                {featureList.length === 0 ? (
+                                    <div className="adm-empty">No feature clicks recorded.</div>
+                                ) : (
+                                    <div className="adm-bars">
+                                        {featureList.map(f => (
+                                            <div key={f._id} className="adm-bar-row">
+                                                <div className="adm-bar-meta">
+                                                    <span>{f._id}</span>
+                                                    <strong>{f.clicks}</strong>
+                                                </div>
+                                                <div className="adm-bar-track">
+                                                    <div
+                                                        className="adm-bar-fill"
+                                                        style={{ width: `${Math.max(4, (f.clicks / maxFeature) * 100)}%` }}
+                                                    />
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="adm-card">
+                                <h3 className="adm-label-cap">Top Button Interactions</h3>
+                                {interactionList.length === 0 ? (
+                                    <div className="adm-empty">No button interactions recorded.</div>
+                                ) : (
+                                    <div className="adm-bars">
+                                        {interactionList.map(i => (
+                                            <div key={i._id} className="adm-bar-row">
+                                                <div className="adm-bar-meta">
+                                                    <span>{i._id}</span>
+                                                    <strong>{i.count}</strong>
+                                                </div>
+                                                <div className="adm-bar-track">
+                                                    <div
+                                                        className="adm-bar-fill adm-bar-fill-green"
+                                                        style={{ width: `${Math.max(4, (i.count / maxInteraction) * 100)}%` }}
+                                                    />
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        {/* Deep Insights Loader */}
+                        <div className="adm-card">
+                            <div className="adm-section-head">
+                                <div>
+                                    <h3 className="adm-label-cap" style={{ margin: 0 }}>Deep Window Insights</h3>
+                                    <p className="adm-section-sub">
+                                        Loads full event &amp; hourly traffic stats from /api/admin/insights.
+                                    </p>
+                                </div>
+                                <div className="adm-actions">
+                                    <select
+                                        className="adm-select"
+                                        value={insightsDays}
+                                        onChange={e => setInsightsDays(Number(e.target.value))}
+                                    >
+                                        <option value={7}>Last 7 days</option>
+                                        <option value={30}>Last 30 days</option>
+                                        <option value={60}>Last 60 days</option>
+                                        <option value={90}>Last 90 days</option>
+                                    </select>
+                                    <button
+                                        className="adm-btn adm-btn-primary"
+                                        onClick={() => fetchInsights(password, insightsDays)}
+                                        disabled={insightsLoading}
+                                    >
+                                        {insightsLoading ? 'Loading…' : 'Load Insights'}
+                                    </button>
                                 </div>
                             </div>
 
-                            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
-                                <h3 className="text-sm font-semibold text-white mb-3">Top Features (Tab Clicks)</h3>
-                                <div className="space-y-2 text-xs">
-                                    {(adminData?.analytics?.features || []).map(f => (
-                                        <div key={f._id} className="flex justify-between py-1 border-b border-slate-800/60">
-                                            <span className="text-slate-300">{f._id}</span>
-                                            <span className="font-semibold text-emerald-300">{f.clicks}</span>
+                            {insightsSummary && (
+                                <div className="adm-grid-4" style={{ marginTop: '16px' }}>
+                                    <div>
+                                        <div className="adm-kpi-label">Active Users ({insights.days}d)</div>
+                                        <div className="adm-kpi-val" style={{ fontSize: '20px' }}>{insightsSummary.uniqueUsers}</div>
+                                    </div>
+                                    <div>
+                                        <div className="adm-kpi-label">Events Logged</div>
+                                        <div className="adm-kpi-val" style={{ fontSize: '20px' }}>{insightsSummary.totalEvents.toLocaleString()}</div>
+                                    </div>
+                                    <div>
+                                        <div className="adm-kpi-label">Hourly Traffic Total</div>
+                                        <div className="adm-kpi-val" style={{ fontSize: '20px' }}>{insightsSummary.totalHits.toLocaleString()}</div>
+                                    </div>
+                                    <div>
+                                        <div className="adm-kpi-label">Peak Hour (IST)</div>
+                                        <div className="adm-kpi-val adm-mono" style={{ fontSize: '15px', marginTop: '8px' }}>
+                                            {insightsSummary.peakHour
+                                                ? `${insightsSummary.peakHour.hour} (${insightsSummary.peakHour.hits})`
+                                                : '—'}
                                         </div>
-                                    ))}
+                                    </div>
                                 </div>
-                            </div>
+                            )}
                         </div>
-                    </div>
+                    </>
                 )}
 
-                {/* TAB 3: USERS */}
+                {/* ==================== TAB 3: USERS ==================== */}
                 {activeTab === 'users' && (
-                    <div className="space-y-4">
-                        <input
-                            type="text"
-                            value={userSearch}
-                            onChange={e => setUserSearch(e.target.value)}
-                            placeholder="Search users by name or email…"
-                            className="w-full max-w-md px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-indigo-500"
-                        />
-                        <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
-                            <div className="overflow-x-auto">
-                                <table className="w-full text-left text-xs">
-                                    <thead className="bg-slate-800/60 text-slate-400 uppercase">
+                    <>
+                        <div className="adm-toolbar">
+                            <input
+                                type="text"
+                                className="adm-input adm-search"
+                                value={userSearch}
+                                onChange={e => setUserSearch(e.target.value)}
+                                placeholder="Search name or email…"
+                            />
+                            <select
+                                className="adm-select"
+                                value={userSectionFilter}
+                                onChange={e => setUserSectionFilter(e.target.value)}
+                            >
+                                <option value="ALL">All Sections</option>
+                                {['A', 'B', 'C', 'D', 'E', 'F', 'G'].map(sec => (
+                                    <option key={sec} value={sec}>Section {sec}</option>
+                                ))}
+                            </select>
+                            <label className="adm-toggle">
+                                <input
+                                    type="checkbox"
+                                    checked={userOltOnly}
+                                    onChange={e => setUserOltOnly(e.target.checked)}
+                                />
+                                OLT Saved Only
+                            </label>
+                            <span style={{ fontSize: '12px', color: 'var(--text-muted)', marginLeft: 'auto' }}>
+                                Showing {filteredUsers.length} of {adminData?.users?.length || 0}
+                            </span>
+                        </div>
+
+                        <div className="adm-table-wrap">
+                            <div className="adm-table-scroll">
+                                <table className="adm-table">
+                                    <thead>
                                         <tr>
-                                            <th className="px-4 py-3">User</th>
-                                            <th className="px-4 py-3">Section / Term</th>
-                                            <th className="px-4 py-3">OLT</th>
-                                            <th className="px-4 py-3">Last Active</th>
-                                            <th className="px-4 py-3 text-right">Details</th>
+                                            <th>User</th>
+                                            <th>Section / Term</th>
+                                            <th>OLT Creds</th>
+                                            <th>Last Active</th>
+                                            <th>Joined</th>
+                                            <th style={{ textAlign: 'right' }}>Activity</th>
                                         </tr>
                                     </thead>
-                                    <tbody className="divide-y divide-slate-800">
-                                        {filteredUsers.map(u => (
-                                            <tr key={u._id} className="hover:bg-slate-800/40">
-                                                <td className="px-4 py-3">
-                                                    <div className="font-semibold text-white">{u.name}</div>
-                                                    <div className="text-slate-400 font-mono">{u.email}</div>
-                                                </td>
-                                                <td className="px-4 py-3 text-slate-300">
-                                                    Sec {u.defaultSection} · {u.defaultTerm}
-                                                </td>
-                                                <td className="px-4 py-3">
-                                                    {u.oltUsername
-                                                        ? <span className="text-emerald-400 font-semibold">Saved</span>
-                                                        : <span className="text-slate-500">None</span>}
-                                                </td>
-                                                <td className="px-4 py-3 text-slate-400">{formatTime(u.lastActive)}</td>
-                                                <td className="px-4 py-3 text-right">
-                                                    <button
-                                                        onClick={() => handleInspectUser(u.email)}
-                                                        disabled={userDetailsLoading}
-                                                        className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-indigo-300 font-medium"
-                                                    >
-                                                        Inspect
-                                                    </button>
-                                                </td>
+                                    <tbody>
+                                        {filteredUsers.length === 0 ? (
+                                            <tr>
+                                                <td colSpan={6} className="adm-empty">No users match your filter.</td>
                                             </tr>
-                                        ))}
+                                        ) : (
+                                            filteredUsers.map(u => {
+                                                const initials = (u.name || u.email || '?')
+                                                    .split(' ')
+                                                    .map(w => w[0])
+                                                    .join('')
+                                                    .slice(0, 2)
+                                                    .toUpperCase();
+                                                return (
+                                                    <tr key={u._id}>
+                                                        <td>
+                                                            <div className="adm-user-cell">
+                                                                <div className="adm-avatar">
+                                                                    {u.picture ? <img src={u.picture} alt="" /> : initials}
+                                                                </div>
+                                                                <div>
+                                                                    <div style={{ fontWeight: 600 }}>{u.name || 'Unnamed'}</div>
+                                                                    <div className="adm-mono" style={{ fontSize: '11.5px', color: 'var(--text-muted)' }}>
+                                                                        {u.email}
+                                                                    </div>
+                                                                </div>
+                                                            </div>
+                                                        </td>
+                                                        <td>Sec {u.defaultSection || 'A'} · {u.defaultTerm || 'Term-II'}</td>
+                                                        <td>
+                                                            <StatusPill
+                                                                status={u.oltUsername ? 'active' : 'unknown'}
+                                                                label={u.oltUsername ? 'Saved' : 'None'}
+                                                            />
+                                                        </td>
+                                                        <td style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                                                            {formatShortDate(u.lastActive)}
+                                                        </td>
+                                                        <td style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                                                            {formatShortDate(u.createdAt)}
+                                                        </td>
+                                                        <td style={{ textAlign: 'right' }}>
+                                                            <button
+                                                                className="adm-btn adm-btn-ghost"
+                                                                onClick={() => handleInspectUser(u.email)}
+                                                                disabled={userDetailsLoading}
+                                                            >
+                                                                Inspect
+                                                            </button>
+                                                        </td>
+                                                    </tr>
+                                                );
+                                            })
+                                        )}
                                     </tbody>
                                 </table>
                             </div>
                         </div>
+                    </>
+                )}
 
-                        {selectedUser && (
-                            <div className="bg-slate-900 border border-indigo-500/40 rounded-2xl p-4 space-y-3">
-                                <div className="flex items-center justify-between">
-                                    <div>
-                                        <h3 className="text-sm font-bold text-white">{selectedUser.user?.name}</h3>
-                                        <p className="text-xs font-mono text-slate-400">{selectedUser.user?.email}</p>
+                {/* ==================== TAB 4: FEEDBACK ==================== */}
+                {activeTab === 'feedback' && (
+                    <>
+                        <div className="adm-toolbar">
+                            <input
+                                type="text"
+                                className="adm-input adm-search"
+                                value={feedbackSearch}
+                                onChange={e => setFeedbackSearch(e.target.value)}
+                                placeholder="Filter feedback by user or message…"
+                            />
+                        </div>
+
+                        {filteredFeedbacks.length === 0 ? (
+                            <div className="adm-card adm-empty">No feedback entries found.</div>
+                        ) : (
+                            <div className="adm-feedback-list">
+                                {filteredFeedbacks.map(fb => (
+                                    <div key={fb._id} className="adm-card">
+                                        <div className="adm-section-head">
+                                            <div style={{ fontSize: '13px' }}>
+                                                <strong style={{ color: '#fff' }}>{fb.userName || 'Anonymous'}</strong>{' '}
+                                                <span className="adm-mono" style={{ color: 'var(--text-muted)', fontSize: '12px' }}>
+                                                    ({fb.userEmail})
+                                                </span>
+                                            </div>
+                                            <span style={{ fontSize: '11.5px', color: 'var(--text-dim)' }}>
+                                                {formatIST(fb.createdAt)}
+                                            </span>
+                                        </div>
+                                        <p className="adm-feedback-msg">{fb.message}</p>
                                     </div>
+                                ))}
+                            </div>
+                        )}
+                    </>
+                )}
+
+                {/* ==================== TAB 5: MHE WATCHER ==================== */}
+                {activeTab === 'mhe' && (
+                    <>
+                        <div className="adm-card">
+                            <div className="adm-section-head">
+                                <div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                                        <h2 style={{ margin: 0, fontSize: '16px' }}>McGraw Hill Assignment Watcher</h2>
+                                        <StatusPill
+                                            status={mheStatus?.enabled ? 'active' : 'offline'}
+                                            label={mheStatus?.enabled ? 'Enabled' : 'Disabled'}
+                                        />
+                                        {mheStatus?.scrapeBusy && <StatusPill status="standby" label="Scraping…" />}
+                                    </div>
+                                    <p className="adm-section-sub">
+                                        Section: <span className="adm-mono">{mheStatus?.sectionId || '—'}</span>
+                                        {' · '}Interval: every {mheStatus?.intervalMinutes ?? '—'} min
+                                        {' · '}Mail: {mheStatus?.mailProvider || '—'}
+                                    </p>
+                                </div>
+
+                                <div className="adm-actions">
                                     <button
-                                        onClick={() => setSelectedUser(null)}
-                                        className="text-xs text-slate-400 hover:text-white"
+                                        className="adm-btn adm-btn-primary"
+                                        onClick={() => handleMheAction('/api/admin/mhe-watch/run', {}, 'Manual scrape')}
+                                        disabled={mheBusy}
                                     >
-                                        Close ✕
+                                        Run Now
+                                    </button>
+                                    <button
+                                        className="adm-btn adm-btn-ghost"
+                                        onClick={() => handleMheAction('/api/admin/mhe-watch/run', { resendWelcome: true }, 'Resend welcome')}
+                                        disabled={mheBusy}
+                                    >
+                                        Run + Welcome
+                                    </button>
+                                    <button
+                                        className="adm-btn adm-btn-ghost"
+                                        onClick={() => handleMheAction('/api/admin/mhe-watch/test-mail', {}, 'Test mail')}
+                                        disabled={mheBusy}
+                                    >
+                                        Send Test Mail
                                     </button>
                                 </div>
-                                <div className="max-h-64 overflow-y-auto divide-y divide-slate-800 text-xs">
-                                    {(selectedUser.recentEventsRaw || []).slice(0, 40).map(ev => (
-                                        <div key={ev._id} className="py-1.5 flex justify-between gap-2">
-                                            <span className="text-slate-300">
-                                                <span className="text-indigo-400 font-mono">{ev.eventType}</span> · {ev.eventName}
-                                            </span>
-                                            <span className="text-slate-500 whitespace-nowrap">{formatTime(ev.timestamp)}</span>
-                                        </div>
+                            </div>
+
+                            <div className="adm-metrics-row" style={{ marginTop: '14px' }}>
+                                <span>Last Outcome: <strong>{mheStatus?.status?.lastOutcome || '—'}</strong></span>
+                                <span>Total Runs: <strong>{mheStatus?.status?.runs ?? 0}</strong></span>
+                                <span>Failures: <strong>{mheStatus?.consecutiveFailures ?? 0}</strong></span>
+                                <span>Last Run: <strong>{formatShortDate(mheStatus?.status?.lastRunAt)}</strong></span>
+                                <span>Next Run: <strong>{formatShortDate(mheStatus?.status?.nextRunAt)}</strong></span>
+                            </div>
+
+                            {mheStatus?.status?.lastError && (
+                                <div className="adm-node-err" style={{ marginTop: '10px' }}>
+                                    Last Error: {mheStatus.status.lastError}
+                                </div>
+                            )}
+
+                            {(mheStatus?.recipients || []).length > 0 && (
+                                <div style={{ marginTop: '12px' }}>
+                                    <span style={{ fontSize: '11.5px', color: 'var(--text-muted)', marginRight: '8px' }}>
+                                        Recipients:
+                                    </span>
+                                    {mheStatus.recipients.map(r => (
+                                        <span key={r} className="adm-chip adm-mono">{r}</span>
                                     ))}
                                 </div>
-                            </div>
-                        )}
-                    </div>
-                )}
-
-                {/* TAB 4: FEEDBACK */}
-                {activeTab === 'feedback' && (
-                    <div className="space-y-3">
-                        {(adminData?.feedbacks || []).length === 0 ? (
-                            <div className="text-xs text-slate-400">No feedback submitted yet.</div>
-                        ) : (
-                            adminData.feedbacks.map(fb => (
-                                <div key={fb._id} className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
-                                    <div className="flex justify-between text-xs text-slate-400">
-                                        <span>
-                                            <b className="text-white">{fb.userName}</b> ({fb.userEmail})
-                                        </span>
-                                        <span>{formatTime(fb.createdAt)}</span>
-                                    </div>
-                                    <p className="mt-2 text-sm text-slate-200 whitespace-pre-wrap">{fb.message}</p>
-                                </div>
-                            ))
-                        )}
-                    </div>
-                )}
-
-                {/* TAB 5: MHE WATCHER */}
-                {activeTab === 'mhe' && (
-                    <div className="space-y-4">
-                        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
-                            <div className="space-y-1 text-xs text-slate-300">
-                                <div>
-                                    Status:{' '}
-                                    <b className={mheStatus?.enabled ? 'text-emerald-400' : 'text-rose-400'}>
-                                        {mheStatus?.enabled ? 'Enabled' : 'Disabled'}
-                                    </b>
-                                    {' · '}Provider: <b>{mheStatus?.mailProvider || '—'}</b>
-                                    {' · '}Last Outcome: <b>{mheStatus?.status?.lastOutcome || '—'}</b>
-                                </div>
-                                <div className="text-slate-400">
-                                    Last Run: {formatTime(mheStatus?.status?.lastRunAt)} · Next Run: {formatTime(mheStatus?.status?.nextRunAt)}
-                                </div>
-                                {mheStatus?.status?.lastError && (
-                                    <div className="text-rose-400">Last Error: {mheStatus.status.lastError}</div>
-                                )}
-                            </div>
-                            <div className="flex gap-2">
-                                <button
-                                    onClick={() => handleMheAction('/api/admin/mhe-watch/run', 'Manual run')}
-                                    disabled={mheBusy}
-                                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold text-white"
-                                >
-                                    Run Watcher Now
-                                </button>
-                                <button
-                                    onClick={() => handleMheAction('/api/admin/mhe-watch/test-mail', 'Test mail')}
-                                    disabled={mheBusy}
-                                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-semibold text-slate-200"
-                                >
-                                    Send Test Mail
-                                </button>
-                            </div>
+                            )}
                         </div>
 
-                        {mheMessage && (
-                            <div className="p-3 rounded-xl bg-indigo-500/10 border border-indigo-500/30 text-xs text-indigo-200">
-                                {mheMessage}
-                            </div>
-                        )}
+                        {mheMessage && <div className="adm-alert adm-alert-info">{mheMessage}</div>}
 
-                        <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
-                            <table className="w-full text-left text-xs">
-                                <thead className="bg-slate-800/60 text-slate-400 uppercase">
-                                    <tr>
-                                        <th className="px-4 py-3">Assignment</th>
-                                        <th className="px-4 py-3">Due</th>
-                                        <th className="px-4 py-3 text-right">Status</th>
-                                    </tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-800">
-                                    {(mheStatus?.snapshot?.data || []).map((a, idx) => (
-                                        <tr key={`${a.name}-${idx}`}>
-                                            <td className="px-4 py-3 text-slate-200">{a.name}</td>
-                                            <td className="px-4 py-3 text-slate-400">{a.dueLabel || a.dueDate}</td>
-                                            <td className="px-4 py-3 text-right font-semibold text-indigo-300">{a.status}</td>
+                        <div className="adm-table-wrap">
+                            <div className="adm-table-scroll">
+                                <table className="adm-table">
+                                    <thead>
+                                        <tr>
+                                            <th>Assignment</th>
+                                            <th>Due Date</th>
+                                            <th>Time Left</th>
+                                            <th style={{ textAlign: 'right' }}>Status</th>
                                         </tr>
-                                    ))}
-                                </tbody>
-                            </table>
+                                    </thead>
+                                    <tbody>
+                                        {(mheStatus?.snapshot?.data || []).length === 0 ? (
+                                            <tr>
+                                                <td colSpan={4} className="adm-empty">No assignments snapshot stored yet.</td>
+                                            </tr>
+                                        ) : (
+                                            mheStatus.snapshot.data.map((a, idx) => (
+                                                <tr key={`${a.name}-${idx}`}>
+                                                    <td style={{ fontWeight: 500 }}>{a.name}</td>
+                                                    <td className="adm-mono" style={{ color: 'var(--text-muted)' }}>
+                                                        {a.dueDate || 'No due date'}
+                                                    </td>
+                                                    <td>
+                                                        <StatusPill
+                                                            status={a.isPastDue ? 'suspended' : 'standby'}
+                                                            label={a.dueLabel || 'No due date'}
+                                                        />
+                                                    </td>
+                                                    <td style={{ textAlign: 'right' }}>
+                                                        <StatusPill status={mheStatusVariant(a.status)} label={a.status} />
+                                                    </td>
+                                                </tr>
+                                            ))
+                                        )}
+                                    </tbody>
+                                </table>
+                            </div>
                         </div>
-                    </div>
+                    </>
                 )}
             </main>
+
+            {/* ==================== USER INSPECTOR MODAL ==================== */}
+            {selectedUser && (
+                <div className="adm-modal-backdrop" onClick={() => setSelectedUser(null)}>
+                    <div className="adm-modal" onClick={e => e.stopPropagation()}>
+                        <div className="adm-section-head">
+                            <div>
+                                <h2 style={{ margin: 0 }}>{selectedUser.user?.name || 'User Details'}</h2>
+                                <p className="adm-section-sub adm-mono">
+                                    {selectedUser.user?.email} · Sec {selectedUser.user?.defaultSection} · {selectedUser.user?.defaultTerm}
+                                </p>
+                            </div>
+                            <button className="adm-btn adm-btn-ghost" onClick={() => setSelectedUser(null)}>
+                                ✕ Close
+                            </button>
+                        </div>
+
+                        {(selectedUser.activityRaw || []).length > 0 && (
+                            <div>
+                                <h3 className="adm-label-cap">7-Day Activity</h3>
+                                <div className="adm-bars">
+                                    {(() => {
+                                        const maxDay = Math.max(1, ...selectedUser.activityRaw.map(d => d.count || 0));
+                                        return selectedUser.activityRaw.map(d => (
+                                            <div key={d._id} className="adm-bar-row">
+                                                <div className="adm-bar-meta">
+                                                    <span className="adm-mono">{d._id}</span>
+                                                    <strong>{d.count} events</strong>
+                                                </div>
+                                                <div className="adm-bar-track">
+                                                    <div
+                                                        className="adm-bar-fill"
+                                                        style={{ width: `${Math.max(4, (d.count / maxDay) * 100)}%` }}
+                                                    />
+                                                </div>
+                                            </div>
+                                        ));
+                                    })()}
+                                </div>
+                            </div>
+                        )}
+
+                        <div>
+                            <h3 className="adm-label-cap">
+                                Recent Events ({(selectedUser.recentEventsRaw || []).length})
+                            </h3>
+                            <div className="adm-event-list">
+                                {(selectedUser.recentEventsRaw || []).length === 0 ? (
+                                    <div className="adm-empty">No recent events.</div>
+                                ) : (
+                                    selectedUser.recentEventsRaw.slice(0, 60).map(ev => (
+                                        <div key={ev._id} className="adm-event-item">
+                                            <span>
+                                                <span className="adm-mono" style={{ color: '#818cf8', marginRight: '8px' }}>
+                                                    {ev.eventType}
+                                                </span>
+                                                {ev.eventName}
+                                            </span>
+                                            <span style={{ color: 'var(--text-dim)', whiteSpace: 'nowrap' }}>
+                                                {formatShortDate(ev.timestamp)}
+                                            </span>
+                                        </div>
+                                    ))
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }
