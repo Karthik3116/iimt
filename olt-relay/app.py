@@ -607,7 +607,7 @@ def scrape_olt(username: str, password: str, section: str, term: str) -> dict:
 # ============================================================
 @app.api_route("/", methods=["GET", "HEAD"])
 def health():
-    return {"ok": True, "service": "olt-drission-relay", "version": 3}
+    return {"ok": True, "service": "olt-camoufox-relay", "version": 2}
 
 
 @app.post("/api/olt-fetch")
