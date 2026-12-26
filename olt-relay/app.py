@@ -49,15 +49,16 @@ CHALLENGES = (
     "access denied",
 )
 
+# Keep stylesheets & JS intact for Cloudflare and OLT scripts
 BLOCKED_RESOURCE_PATTERNS = [
     "*.png", "*.jpg", "*.jpeg", "*.gif", "*.svg", "*.webp", "*.ico",
     "*.woff", "*.woff2", "*.ttf", "*.eot", "*.otf",
-    "*.mp4", "*.webm", "*.mp3", "*.css",
+    "*.mp4", "*.webm", "*.mp3",
 ]
 
 CLOUDFLARE_WAIT = 15
-PREP_TIMEOUT = 20
-SUBJECT_TIMEOUT = 12
+FIRST_SUBJECT_TIMEOUT = 22
+SUBJECT_TIMEOUT = 10
 BROWSER_IDLE_TTL = 600  # close warm Chromium after 10 min idle
 
 browser_lock = threading.Lock()
@@ -109,9 +110,11 @@ def launch_browser():
         opts.set_argument("--disable-software-rasterizer")
 
     page = ChromiumPage(opts)
+    page.set.timeouts(base=10, page_load=20, script=8)
+    page.set.load_mode.eager()
 
     try:
-        ua = page.run_js("return navigator.userAgent;") or ""
+        ua = page.run_js("return navigator.userAgent;", timeout=4) or ""
         if "HeadlessChrome" in ua:
             page.run_cdp(
                 "Network.setUserAgentOverride",
@@ -140,8 +143,8 @@ def close_browser():
             pass
 
 
-def reset_session(page):
-    """Clear all student cookies, storage, and DOM state between requests."""
+def reset_session(page, navigate_blank: bool = False):
+    """Clear all student cookies and origin storage without blocking on about:blank load."""
     try:
         page.run_cdp("Network.clearBrowserCookies")
     except Exception:
@@ -154,18 +157,18 @@ def reset_session(page):
         )
     except Exception:
         pass
-    try:
-        page.get("about:blank")
-    except Exception:
-        close_browser()
-        raise
+    if navigate_blank:
+        try:
+            page.run_cdp("Page.navigate", url="about:blank")
+        except Exception:
+            close_browser()
 
 
 def get_warm_browser():
     global _warm_page, _last_used
     if _warm_page is not None:
         try:
-            if _warm_page.run_js("return 1;") == 1:
+            if _warm_page.run_js("return 1;", timeout=3) == 1:
                 _last_used = time.monotonic()
                 return _warm_page
         except Exception:
@@ -271,10 +274,13 @@ return 'waiting';
 
 
 def login(page, username: str, password: str):
-    page.get(LOGIN_URL)
+    page.get(LOGIN_URL, retry=1, timeout=20)
     wait_portal(page)
 
-    if page.run_js("return Boolean(document.querySelector('#signOffForm, #studdetForm, #attendanceForm'));"):
+    if page.run_js(
+        "return Boolean(document.querySelector('#signOffForm, #studdetForm, #attendanceForm'));",
+        timeout=4,
+    ):
         return
 
     user = page.ele("#UserName", timeout=12)
@@ -316,13 +322,13 @@ def login(page, username: str, password: str):
     pwd.input(password, clear=True)
     btn.click()
 
-    time.sleep(0.15)
+    time.sleep(0.2)
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         try:
-            state = page.run_js(LOGIN_STATUS_JS)
-        except ContextLostError:
-            time.sleep(0.08)
+            state = page.run_js(LOGIN_STATUS_JS, timeout=4)
+        except (ContextLostError, TimeoutError):
+            time.sleep(0.1)
             continue
 
         if state == "signed_in":
@@ -341,10 +347,10 @@ def login(page, username: str, password: str):
 
 
 # ============================================================
-# JS: DROPDOWN STEPPER & FAST PARALLEL IN-BROWSER FETCH
+# JS: DROPDOWN STEPPER WITH REQUEST RECORDER
 # ============================================================
 STEP_JS = r"""
-const [program, term, subject, section, roll, prepOnly] = arguments;
+const [program, term, subject, section, roll, recordTraffic] = arguments;
 
 if (location.protocol !== 'https:' || location.hostname !== 'olt.iimtrichy.ac.in') {
   return { error: 'UNEXPECTED_URL' };
@@ -355,6 +361,99 @@ if (['just a moment', 'attention required', 'security verification', 'access den
     .some(x => title.includes(x))) {
   return { challenge: true };
 }
+
+const installRecorder = () => {
+  if (window.__oltHooked) return;
+  window.__oltHooked = true;
+
+  const save = entry => {
+    const step = window.__oltStep;
+    if (step !== 'Subject' && step !== 'Section') return;
+    try {
+      const list = JSON.parse(sessionStorage.getItem('__oltRec') || '[]');
+      list.push({ ...entry, step });
+      sessionStorage.setItem('__oltRec', JSON.stringify(list.slice(-12)));
+    } catch {}
+  };
+
+  const formBody = (formEl, submitter) => {
+    const fd = new FormData(formEl);
+    if (submitter?.name) fd.append(submitter.name, submitter.value || '');
+    const p = new URLSearchParams();
+    for (const [k, v] of fd.entries()) if (typeof v === 'string') p.append(k, v);
+    return p.toString();
+  };
+
+  const origSubmit = HTMLFormElement.prototype.submit;
+  HTMLFormElement.prototype.submit = function() {
+    try {
+      const url = this.getAttribute('action') || location.href;
+      const method = (this.getAttribute('method') || this.method || 'GET').toUpperCase();
+      save({ kind: 'form', url, method, headers: {}, body: formBody(this) });
+    } catch {}
+    return origSubmit.apply(this, arguments);
+  };
+
+  document.addEventListener('submit', e => {
+    try {
+      const f = e.target;
+      const s = e.submitter;
+      const url = s?.getAttribute('formaction') || f.getAttribute('action') || location.href;
+      const method = (s?.getAttribute('formmethod') || f.getAttribute('method') || f.method || 'GET').toUpperCase();
+      save({ kind: 'submit', url, method, headers: {}, body: formBody(f, s) });
+    } catch {}
+  }, true);
+
+  const origFetch = window.fetch;
+  window.fetch = function(input, init = {}) {
+    try {
+      const url = typeof input === 'string' ? input : (input?.url || '');
+      const method = (init.method || input?.method || 'GET').toUpperCase();
+      const headers = {};
+      if (init.headers) {
+        new Headers(init.headers).forEach((v, k) => { headers[k] = v; });
+      }
+      let body = '';
+      if (typeof init.body === 'string') body = init.body;
+      else if (init.body instanceof URLSearchParams) body = init.body.toString();
+      else if (init.body instanceof FormData) {
+        const p = new URLSearchParams();
+        for (const [k, v] of init.body.entries()) if (typeof v === 'string') p.append(k, v);
+        body = p.toString();
+      }
+      save({ kind: 'fetch', url, method, headers, body });
+    } catch {}
+    return origFetch.apply(this, arguments);
+  };
+
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSetHdr = XMLHttpRequest.prototype.setRequestHeader;
+  const origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    this.__oltMeta = { method: String(method || 'GET').toUpperCase(), url: String(url || ''), headers: {} };
+    return origOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
+    if (this.__oltMeta) this.__oltMeta.headers[k] = v;
+    return origSetHdr.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function(body) {
+    try {
+      if (this.__oltMeta) {
+        let b = '';
+        if (typeof body === 'string') b = body;
+        else if (body instanceof URLSearchParams) b = body.toString();
+        else if (body instanceof FormData) {
+          const p = new URLSearchParams();
+          for (const [k, v] of body.entries()) if (typeof v === 'string') p.append(k, v);
+          b = p.toString();
+        }
+        save({ kind: 'xhr', ...this.__oltMeta, body: b });
+      }
+    } catch {}
+    return origSend.apply(this, arguments);
+  };
+};
 
 const norm = v => String(v || '').replace(/\s+/g, ' ').trim();
 const clean = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -397,36 +496,33 @@ const field = n => form.querySelector(`select[name="Selector.${n}"]`);
 const selected = f => norm(f?.selectedOptions?.[0]?.text);
 const grid = form.querySelector('table[id$="GridViewAttendanceMerged"]');
 
-const steps = prepOnly
-  ? [['Program', field('Program'), program], ['Term', field('Term'), term]]
-  : [
-      ['Program', field('Program'), program],
-      ['Term', field('Term'), term],
-      ['Subject', field('Subject'), subject],
-      ['Section', field('Section'), section],
-    ];
+const steps = [
+  ['Program', field('Program'), program],
+  ['Term', field('Term'), term],
+  ['Subject', field('Subject'), subject],
+  ['Section', field('Section'), section],
+];
 
 for (const [label, f, wanted] of steps) {
   if (!f || f.disabled) return { wait: true };
   const opt = findOpt(f, wanted);
   if (!opt) {
     const validOpts = [...f.options].filter(o => o.value !== '');
-    if (!prepOnly && (label === 'Subject' || label === 'Section') && validOpts.length > 0) {
+    if ((label === 'Subject' || label === 'Section') && validOpts.length > 0) {
       return { notStarted: true };
     }
     return { wait: true };
   }
   if (namesMatch(selected(f), wanted)) continue;
+  if (recordTraffic) {
+    installRecorder();
+    window.__oltStep = label;
+  }
   window.__oldGrid = grid ? [grid, grid.innerHTML] : null;
   window.__changedAt = Date.now();
   f.selectedIndex = opt.index;
   f.dispatchEvent(new Event('change', { bubbles: true }));
   return { changed: true };
-}
-
-if (prepOnly) {
-  const sf = field('Subject');
-  return sf && !sf.disabled && sf.options.length > 1 ? { ready: true } : { wait: true };
 }
 
 const old = window.__oldGrid;
@@ -457,17 +553,25 @@ if (!/attended/i.test(headers[headers.length - 2]) || !/total/i.test(headers[hea
 }
 
 const headerParts = [...rawRows[hdrIdx].cells].map(cellParts);
+const subjField = field('Subject');
+const secField = field('Section');
 return {
   headers,
   headerParts,
   row,
-  subject: selected(field('Subject')),
-  section: selected(field('Section')),
+  subject: selected(subjField),
+  section: selected(secField),
+  subjectValue: subjField?.value || '',
+  sectionValue: secField?.value || '',
 };
 """
 
-PARALLEL_FETCH_JS = r"""
-const [subjects, section, roll] = arguments;
+
+# ============================================================
+# JS: PROBE-FIRST PARALLEL REPLAY USING CAPTURED OLT REQUESTS
+# ============================================================
+PARALLEL_REPLAY_JS = r"""
+const [subjects, section, roll, firstSubjVal, firstSecVal] = arguments;
 window.__oltDone = false;
 window.__oltOut = {};
 window.__oltDiag = [];
@@ -510,14 +614,18 @@ window.__oltDiag = [];
       .filter(Boolean);
   };
 
-  const extract = (doc, wantedSubj) => {
-    const form = doc.querySelector('#attendanceForm');
-    const grid = form?.querySelector('table[id$="GridViewAttendanceMerged"]');
+  const extractHtml = (text, wantedSubj) => {
+    if (!text || !/GridViewAttendanceMerged/i.test(text)) return null;
+    const doc = new DOMParser().parseFromString(text, 'text/html');
+    const grid = doc.querySelector('table[id$="GridViewAttendanceMerged"]');
     if (!grid || grid.rows.length < 2) return null;
 
-    const subj = selectedText(form.querySelector('select[name="Selector.Subject"]'));
-    const sec = selectedText(form.querySelector('select[name="Selector.Section"]'));
-    if (!namesMatch(subj, wantedSubj) || !namesMatch(sec, section)) return null;
+    const subjSel = doc.querySelector('select[name="Selector.Subject"]');
+    const secSel = doc.querySelector('select[name="Selector.Section"]');
+    const subj = subjSel ? selectedText(subjSel) : wantedSubj;
+    const sec = secSel ? selectedText(secSel) : section;
+    if (subjSel && subj && !namesMatch(subj, wantedSubj)) return null;
+    if (secSel && sec && !namesMatch(sec, section)) return null;
 
     const rawRows = [...grid.rows];
     const rows = rawRows.map(r => [...r.cells].map(c => norm(c.textContent)));
@@ -533,109 +641,232 @@ window.__oltDiag = [];
     }
 
     const headerParts = [...rawRows[hdrIdx].cells].map(cellParts);
-    return { headers, headerParts, row, subject: subj, section: sec };
+    return { headers, headerParts, row, subject: subj || wantedSubj, section: sec || section };
   };
 
-  const postForm = async (formEl, updates, eventTarget) => {
-    const fd = new FormData(formEl);
-    for (const [k, v] of Object.entries(updates)) fd.set(k, v);
-    if (fd.has('__EVENTTARGET') && eventTarget) {
-      fd.set('__EVENTTARGET', eventTarget);
-      fd.set('__EVENTARGUMENT', '');
+  const extractTokens = (text) => {
+    const tokens = {};
+    if (!text) return tokens;
+    const doc = new DOMParser().parseFromString(text, 'text/html');
+    for (const name of ['__RequestVerificationToken', '__VIEWSTATE', '__VIEWSTATEGENERATOR', '__EVENTVALIDATION']) {
+      const inp = doc.querySelector(`input[name="${name}"]`);
+      if (inp?.value) tokens[name] = inp.value;
     }
-    const action = formEl.getAttribute('action') || location.href;
-    const method = (formEl.getAttribute('method') || 'post').toLowerCase();
-    const params = new URLSearchParams();
-    for (const [k, v] of fd.entries()) {
-      if (typeof v === 'string') params.append(k, v);
+    const deltaRe = /(?:^|\|)hiddenField\|([^|]*)\|([^|]*)/g;
+    let m;
+    while ((m = deltaRe.exec(text)) !== null) {
+      tokens[m[1]] = m[2];
     }
-    const isGet = method === 'get';
-    const res = await fetch(isGet ? action.split('?')[0] + '?' + params : action, {
-      method: method.toUpperCase(),
+    return tokens;
+  };
+
+  const findSectionFromResp = (text) => {
+    if (!text) return null;
+    const trimmed = text.trim();
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const arr = Array.isArray(parsed) ? parsed : (parsed.sections || parsed.data || parsed.items || []);
+        for (const item of arr) {
+          if (typeof item === 'string' && namesMatch(item, section)) return item;
+          if (item && typeof item === 'object') {
+            const label = item.text ?? item.Text ?? item.name ?? item.Name ?? item.label ?? item.value ?? item.Value;
+            const val = item.value ?? item.Value ?? item.id ?? item.Id ?? label;
+            if (namesMatch(label, section) || namesMatch(val, section)) return String(val);
+          }
+        }
+      } catch {}
+    }
+    const doc = new DOMParser().parseFromString(text, 'text/html');
+    const secSel = doc.querySelector('select[name="Selector.Section"]');
+    const secOpt = findOpt(secSel, section);
+    return secOpt ? secOpt.value : null;
+  };
+
+  const safeHeaders = (hdrs, isPost) => {
+    const out = {};
+    const allow = new Set(['content-type', 'x-requested-with', 'x-microsoftajax', 'requestverificationtoken', 'accept']);
+    for (const [k, v] of Object.entries(hdrs || {})) {
+      if (allow.has(k.toLowerCase())) out[k] = v;
+    }
+    if (isPost && !Object.keys(out).some(k => k.toLowerCase() === 'content-type')) {
+      out['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
+    }
+    return out;
+  };
+
+  const sendRec = async (rec, newSubjVal, newSecVal, extraTokens = {}) => {
+    const url = new URL(rec.url || location.href, location.href);
+    const method = (rec.method || 'GET').toUpperCase();
+    const isPost = method !== 'GET' && method !== 'HEAD';
+
+    const rewriteParams = (params) => {
+      if (newSubjVal != null) {
+        if (params.has('Selector.Subject')) params.set('Selector.Subject', newSubjVal);
+        else {
+          for (const [k, v] of [...params.entries()]) {
+            if (firstSubjVal && v === firstSubjVal) params.set(k, newSubjVal);
+          }
+        }
+      }
+      if (newSecVal != null) {
+        if (params.has('Selector.Section')) params.set('Selector.Section', newSecVal);
+        else {
+          for (const [k, v] of [...params.entries()]) {
+            if (firstSecVal && v === firstSecVal) params.set(k, newSecVal);
+          }
+        }
+      }
+      for (const [k, v] of Object.entries(extraTokens)) {
+        if (v && params.has(k)) params.set(k, v);
+      }
+    };
+
+    rewriteParams(url.searchParams);
+
+    let bodyStr;
+    if (isPost) {
+      const ct = Object.entries(rec.headers || {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || '';
+      if (ct.includes('application/json') && rec.body) {
+        try {
+          const obj = JSON.parse(rec.body);
+          for (const k of Object.keys(obj)) {
+            if (newSubjVal != null && (k === 'Selector.Subject' || obj[k] === firstSubjVal)) obj[k] = newSubjVal;
+            if (newSecVal != null && (k === 'Selector.Section' || obj[k] === firstSecVal)) obj[k] = newSecVal;
+          }
+          bodyStr = JSON.stringify(obj);
+        } catch { bodyStr = rec.body; }
+      } else {
+        const params = new URLSearchParams(rec.body || '');
+        rewriteParams(params);
+        bodyStr = params.toString();
+      }
+    }
+
+    const res = await fetch(url.href, {
+      method,
       credentials: 'same-origin',
-      signal: AbortSignal.timeout(12000),
-      headers: isGet ? {} : { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: isGet ? undefined : params.toString(),
+      signal: AbortSignal.timeout(7000),
+      headers: safeHeaders(rec.headers, isPost),
+      body: isPost ? bodyStr : undefined,
     });
-    if (!res.ok) return { status: res.status, doc: null };
-    return { status: res.status, doc: new DOMParser().parseFromString(await res.text(), 'text/html') };
+    const text = res.ok ? await res.text() : '';
+    return { status: res.status, ok: res.ok, text };
   };
 
-  const baseForm = document.querySelector('#attendanceForm');
-  const subjSel = baseForm?.querySelector('select[name="Selector.Subject"]');
-  if (!baseForm || !subjSel) {
-    window.__oltDiag.push('no_base_form');
+  let recs = [];
+  try { recs = JSON.parse(sessionStorage.getItem('__oltRec') || '[]'); } catch {}
+
+  const recSec = [...recs].reverse().find(r => r.step === 'Section');
+  const recSubj = [...recs].reverse().find(r => r.step === 'Subject');
+
+  if (!recSec && !recSubj) {
+    window.__oltDiag.push('no_rec');
     window.__oltDone = true;
     return;
   }
 
-  const baseSecOpt = findOpt(baseForm.querySelector('select[name="Selector.Section"]'), section);
+  const describeRec = (tag, r) => {
+    if (!r) return '';
+    const u = new URL(r.url || location.href, location.href);
+    const qKeys = [...new Set([...u.searchParams.keys()])].join('+');
+    return `${tag}:${r.kind}:${r.method}:${u.pathname}${qKeys ? '?' + qKeys : ''}`;
+  };
+  window.__oltDiag.push([describeRec('sub', recSubj), describeRec('sec', recSec)].filter(Boolean).join('|'));
+
+  const baseForm = document.querySelector('#attendanceForm');
+  const subjSel = baseForm?.querySelector('select[name="Selector.Subject"]');
+  if (!subjSel) {
+    window.__oltDiag.push('no_subj_sel');
+    window.__oltDone = true;
+    return;
+  }
+
+  const liveTokens = extractTokens(document.documentElement.innerHTML);
 
   const fetchOne = async (wantedSubj) => {
     try {
       const opt = findOpt(subjSel, wantedSubj);
       if (!opt) return { notStarted: true };
 
-      // Fast path: send Subject + Section together in 1 request if Section option is known
-      const updates1 = { 'Selector.Subject': opt.value };
-      if (baseSecOpt) updates1['Selector.Section'] = baseSecOpt.value;
-      const r1 = await postForm(baseForm, updates1, baseSecOpt ? 'Selector.Section' : 'Selector.Subject');
-      if (!r1.doc) {
-        window.__oltDiag.push(`http_${r1.status}`);
-        return null;
+      if (recSec) {
+        const r1 = await sendRec(recSec, opt.value, firstSecVal, liveTokens);
+        if (r1.ok) {
+          const hit = extractHtml(r1.text, wantedSubj);
+          if (hit) return hit;
+        } else {
+          window.__oltDiag.push(`sec_http_${r1.status}`);
+        }
       }
 
-      const direct = extract(r1.doc, wantedSubj);
-      if (direct) return direct;
+      if (recSubj) {
+        const rSub = await sendRec(recSubj, opt.value, null, liveTokens);
+        if (!rSub.ok) {
+          window.__oltDiag.push(`sub_http_${rSub.status}`);
+          return null;
+        }
+        const direct = extractHtml(rSub.text, wantedSubj);
+        if (direct) return direct;
 
-      // 2-step fallback: read Section options from doc1 and post Section
-      const form1 = r1.doc.querySelector('#attendanceForm');
-      const secSel = form1?.querySelector('select[name="Selector.Section"]');
-      const secOpt = findOpt(secSel, section);
-      if (!form1 || !secOpt) {
-        window.__oltDiag.push('no_sec_opt');
-        return null;
+        if (recSec) {
+          const nextTokens = { ...liveTokens, ...extractTokens(rSub.text) };
+          const nextSecVal = findSectionFromResp(rSub.text) || firstSecVal;
+          const rSec = await sendRec(recSec, opt.value, nextSecVal, nextTokens);
+          if (!rSec.ok) {
+            window.__oltDiag.push(`sec2_http_${rSec.status}`);
+            return null;
+          }
+          const hit2 = extractHtml(rSec.text, wantedSubj);
+          if (hit2) return hit2;
+          window.__oltDiag.push('no_grid');
+        }
       }
-
-      const r2 = await postForm(form1, { 'Selector.Section': secOpt.value }, 'Selector.Section');
-      if (!r2.doc) {
-        window.__oltDiag.push(`http2_${r2.status}`);
-        return null;
-      }
-      const res2 = extract(r2.doc, wantedSubj);
-      if (!res2) window.__oltDiag.push('no_grid');
-      return res2;
+      return null;
     } catch (e) {
       window.__oltDiag.push(e?.name || 'err');
       return null;
     }
   };
 
-  // Run with 4-way concurrency to maximize speed without tripping rate limits
-  const queue = [...subjects];
-  const worker = async () => {
-    while (queue.length) {
-      const s = queue.shift();
-      const data = await fetchOne(s);
-      if (data) window.__oltOut[s] = data;
+  const [probeSubj, ...rest] = subjects;
+  if (probeSubj) {
+    const probeRes = await fetchOne(probeSubj);
+    if (probeRes) {
+      window.__oltOut[probeSubj] = probeRes;
+      if (rest.length) {
+        const batch = await Promise.all(rest.map(async s => [s, await fetchOne(s)]));
+        for (const [s, data] of batch) {
+          if (data) window.__oltOut[s] = data;
+        }
+      }
+    } else {
+      window.__oltDiag.push('probe_miss');
     }
-  };
-  await Promise.all(Array.from({ length: Math.min(4, subjects.length) }, worker));
+  }
+
   window.__oltDone = true;
 })();
 """
 
 
-def run_step(page, term: str, section: str, username: str, subject: str = "", prep_only: bool = False):
-    timeout = PREP_TIMEOUT if prep_only else SUBJECT_TIMEOUT
+def run_step(
+    page,
+    term: str,
+    section: str,
+    username: str,
+    subject: str,
+    record_traffic: bool = False,
+    timeout: float = SUBJECT_TIMEOUT,
+):
     deadline = time.monotonic() + timeout
 
     while time.monotonic() < deadline:
         try:
             res = page.run_js(
-                STEP_JS, OLT_PROGRAM, term, subject, section, username, prep_only
+                STEP_JS, OLT_PROGRAM, term, subject, section, username, record_traffic,
+                timeout=4,
             )
-        except ContextLostError:
+        except (ContextLostError, TimeoutError):
             time.sleep(0.08)
             continue
 
@@ -645,26 +876,44 @@ def run_step(page, term: str, section: str, username: str, subject: str = "", pr
             if res.get("challenge"):
                 wait_portal(page, wait=CLOUDFLARE_WAIT)
                 continue
-            if res.get("notStarted") or res.get("ready") or "row" in res:
+            if res.get("notStarted") or "row" in res:
                 return res
-            time.sleep(0.12 if res.get("changed") else 0.06)
+            time.sleep(0.1 if res.get("changed") else 0.05)
         else:
-            time.sleep(0.08)
+            time.sleep(0.06)
 
-    if prep_only:
-        raise PortalTimeoutError("Timed out loading Program/Term dropdowns")
     return {"notStarted": True}
 
 
-def fetch_parallel(page, subjects: list, section: str, username: str) -> tuple[dict, list]:
+def fetch_parallel(
+    page,
+    subjects: list,
+    section: str,
+    username: str,
+    first_subj_val: str,
+    first_sec_val: str,
+) -> tuple[dict, list]:
+    if not subjects:
+        return {}, []
     try:
-        page.run_js(PARALLEL_FETCH_JS, subjects, section, username)
-        deadline = time.monotonic() + 20
+        page.run_js(
+            PARALLEL_REPLAY_JS,
+            subjects,
+            section,
+            username,
+            first_subj_val,
+            first_sec_val,
+            timeout=5,
+        )
+        deadline = time.monotonic() + 14
         while time.monotonic() < deadline:
-            if page.run_js("return window.__oltDone === true;"):
-                out = page.run_js("return window.__oltOut || {};") or {}
-                diag = page.run_js("return window.__oltDiag || [];") or []
-                return out, diag
+            try:
+                if page.run_js("return window.__oltDone === true;", timeout=3):
+                    out = page.run_js("return window.__oltOut || {};", timeout=4) or {}
+                    diag = page.run_js("return window.__oltDiag || [];", timeout=4) or []
+                    return out, diag
+            except (ContextLostError, TimeoutError):
+                pass
             time.sleep(0.05)
     except Exception:
         pass
@@ -734,49 +983,82 @@ def format_report(report: dict) -> dict:
 # ============================================================
 # CORE SCRAPER
 # ============================================================
-def scrape_olt(username: str, password: str, section: str, term: str) -> dict:
+def scrape_olt(username: str, password: str, section: str, term: str, state: dict) -> dict:
     resolved_term = term if term in TERMS else "Term-II"
     subjects = TERMS[resolved_term]
     clean_section = str(section or "A").strip().upper()
 
     t0 = time.monotonic()
+    state["stage"] = "browser"
     page = get_warm_browser()
-    reset_session(page)
+    reset_session(page, navigate_blank=False)
     t_browser = time.monotonic()
 
     try:
+        state["stage"] = "login"
         login(page, username, password)
         del password
         t_login = time.monotonic()
 
-        page.get(ATTENDANCE_URL)
+        state["stage"] = "nav"
+        page.get(ATTENDANCE_URL, retry=1, timeout=20)
         wait_portal(page)
+        try:
+            page.run_js("sessionStorage.removeItem('__oltRec');", timeout=3)
+        except Exception:
+            pass
         t_nav = time.monotonic()
 
-        run_step(page, resolved_term, clean_section, username, prep_only=True)
-        t_prep = time.monotonic()
+        state["stage"] = "seed"
+        results = {}
+        first_subj_val = ""
+        first_sec_val = ""
+        remaining = []
 
-        fast, diag = fetch_parallel(page, subjects, clean_section, username)
+        for idx, subject in enumerate(subjects):
+            raw = run_step(
+                page,
+                resolved_term,
+                clean_section,
+                username,
+                subject=subject,
+                record_traffic=True,
+                timeout=FIRST_SUBJECT_TIMEOUT if idx == 0 else SUBJECT_TIMEOUT,
+            )
+            results[subject] = format_report(raw)
+            if raw and "row" in raw:
+                first_subj_val = raw.get("subjectValue", "")
+                first_sec_val = raw.get("sectionValue", "")
+                remaining = subjects[idx + 1:]
+                break
+        t_seed = time.monotonic()
+
+        state["stage"] = "parallel"
+        fast, diag = fetch_parallel(
+            page, remaining, clean_section, username, first_subj_val, first_sec_val
+        )
         t_parallel = time.monotonic()
 
-        results = {}
+        state["stage"] = "fallback"
         fast_count = 0
-        for subject in subjects:
+        for subject in remaining:
             raw = fast.get(subject)
             if raw is not None:
                 fast_count += 1
             else:
-                raw = run_step(page, resolved_term, clean_section, username, subject=subject)
+                raw = run_step(
+                    page, resolved_term, clean_section, username, subject=subject
+                )
             results[subject] = format_report(raw)
         t_done = time.monotonic()
 
-        diag_note = f", diag={','.join(set(diag))}" if diag else ""
+        diag_note = f", diag={';'.join(dict.fromkeys(diag))}" if diag else ""
         log(
             f"Fetch SUCCESS in {t_done - t0:.2f}s "
             f"(browser={t_browser - t0:.2f}s, login={t_login - t_browser:.2f}s, "
-            f"nav={t_nav - t_login:.2f}s, prep={t_prep - t_nav:.2f}s, "
-            f"parallel={t_parallel - t_prep:.2f}s, fallback={t_done - t_parallel:.2f}s, "
-            f"fast={fast_count}/{len(subjects)}, term={resolved_term}{diag_note})"
+            f"nav={t_nav - t_login:.2f}s, seed={t_seed - t_nav:.2f}s, "
+            f"parallel={t_parallel - t_seed:.2f}s, fallback={t_done - t_parallel:.2f}s, "
+            f"fast={fast_count}/{len(remaining)}, term={resolved_term}{diag_note})"
         )
         return {
             "success": True,
@@ -785,16 +1067,12 @@ def scrape_olt(username: str, password: str, section: str, term: str) -> dict:
             "term": resolved_term,
         }
     except Exception:
-        # Discard the browser on unexpected failure so the next request starts fresh.
         if not isinstance(sys.exc_info()[1], ValueError):
             close_browser()
         raise
     finally:
         if _warm_page is not None:
-            try:
-                reset_session(_warm_page)
-            except Exception:
-                close_browser()
+            reset_session(_warm_page, navigate_blank=True)
 
 
 # ============================================================
@@ -822,11 +1100,12 @@ def olt_fetch(payload: FetchRequest, x_relay_secret: str = Header(default="")):
             },
         )
 
+    state = {"stage": "init"}
     try:
-        data = scrape_olt(username, payload.password, payload.section, payload.term)
+        data = scrape_olt(username, payload.password, payload.section, payload.term, state)
         return JSONResponse(status_code=200, content=data)
     except Exception as err:
-        log(f"Attendance request failed ({type(err).__name__})")
+        log(f"Attendance request failed at stage={state['stage']} ({type(err).__name__})")
         if isinstance(err, ValueError) and str(err) == "INVALID_CREDS":
             return JSONResponse(
                 status_code=400,
