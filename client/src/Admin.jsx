@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 
 import { API_BASE_URL } from './config';
+import { forecastMetrics, minimumDays, models, weeklyReturns } from './forecast';
 import { NetworkProbe } from './NetworkPath';
 
 /* ============================================================================
@@ -116,24 +117,10 @@ function curve(pts, move = true, yMin = -Infinity, yMax = Infinity) {
 /* ============================================================================
    2. THE PATTERN ENGINE
    Pure statistics that run in the browser (no external AI service):
-   sessionisation, seasonal-trend forecasting, robust anomaly detection (MAD),
+   sessionisation, rolling ensemble forecasting, robust anomaly detection (MAD),
    k-means user segmentation, churn-risk scoring, Markov journey model,
    association lift, cohort retention, lexicon sentiment.
 ============================================================================ */
-function linreg(y) {
-  const n = y.length;
-  if (n < 2) return { slope: 0, intercept: y[0] || 0, r2: 0 };
-  const xm = (n - 1) / 2;
-  const ym = mean(y);
-  let sxy = 0, sxx = 0, syy = 0;
-  for (let i = 0; i < n; i++) {
-    const dx = i - xm, dy = y[i] - ym;
-    sxy += dx * dy; sxx += dx * dx; syy += dy * dy;
-  }
-  const slope = sxx ? sxy / sxx : 0;
-  return { slope, intercept: ym - slope * xm, r2: syy ? (sxy * sxy) / (sxx * syy) : 0 };
-}
-
 function seasonIndex(series, keys) {
   const sums = new Array(7).fill(0), cnt = new Array(7).fill(0);
   series.forEach((v, i) => { const wd = wdOfKey(keys[i]); sums[wd] += v; cnt[wd]++; });
@@ -216,7 +203,7 @@ function analyzeFeedback(feedbacks) {
 
 function analyze(ins, dbUsers, feedbacks) {
   const N = ins.days || 30;
-  const nowMs = Date.now();
+  const nowMs = Date.parse(ins.serverTime) || Date.now();
   const dayKeys = [];
   for (let i = N - 1; i >= 0; i--) dayKeys.push(dayKeyOfMs(nowMs - i * DAY_MS));
   const dayIdx = new Map(dayKeys.map((k, i) => [k, i]));
@@ -240,6 +227,7 @@ function analyze(ins, dbUsers, feedbacks) {
   const hourTotals = new Array(24).fill(0);
   const dayHour = Array.from({ length: N }, () => new Array(24).fill(0));
   const featureStats = new Map();
+  const weeklyActivity = new Map();
   const userMap = new Map();
 
   for (const [t, u, n] of ins.events || []) {
@@ -251,6 +239,11 @@ function analyze(ins, dbUsers, feedbacks) {
     if (di === undefined) continue;
     const h = d.getUTCHours();
     evPerDay[di]++;
+    if (di >= todayI - 14 && di < todayI) {
+      const counts = weeklyActivity.get(n) || [0, 0];
+      counts[di >= todayI - 7 ? 1 : 0]++;
+      weeklyActivity.set(n, counts);
+    }
     dauSets[di].add(email);
     grid[d.getUTCDay()][h]++;
     hourTotals[h]++;
@@ -353,27 +346,26 @@ function analyze(ins, dbUsers, feedbacks) {
     };
   }).filter((s) => s.count > 0);
 
-  /* ---- trend, seasonality, forecast ---- */
-  const keysC = dayKeys.slice(0, complete);
-  const dauC = dau.slice(0, complete);
-  const evC = evPerDay.slice(0, complete);
-  const dauIdx = seasonIndex(dauC, keysC);
+  // Raw events supply sessions and the timeline. The overview can still
+  // show complete daily counts when the event stream hits its size limit.
+  const history = new Map(ins.daily?.map(row => [row.date, row]));
+  const dailyEvents = dayKeys.map((date, i) => history.get(date)?.events ?? evPerDay[i]);
+  const dailyUsers = dayKeys.map((date, i) => history.get(date)?.users ?? dau[i]);
+  const forecasts = forecastMetrics(ins, dayKeys, dau, evPerDay);
+  const changes = !ins.truncated && forecasts.events.days >= 14
+    ? [...weeklyActivity].map(([n, [before, after]]) => ({
+        key: n, label: nameMeta[n].label, before, after, change: after - before
+      })).sort((a, b) => Math.abs(b.change) - Math.abs(a.change)).slice(0, 6)
+    : [];
+  const forecast = forecasts.users;
+  const returns = weeklyReturns(users, evPerDay, ins.truncated);
+  const recentStart = Math.max(0, complete - forecasts.events.days);
+  const keysC = dayKeys.slice(recentStart, complete);
+  const evC = dailyEvents.slice(recentStart, complete);
   const evIdx = seasonIndex(evC, keysC);
-  const m = Math.min(21, dauC.length);
-  const des = dauC.slice(-m).map((v, i) => v / dauIdx[wdOfKey(keysC[keysC.length - m + i])]);
-  const reg = linreg(des);
-  const resid = dauC.slice(-m).map((v, i) => v - (reg.intercept + reg.slope * i) * dauIdx[wdOfKey(keysC[keysC.length - m + i])]);
-  const sd = stdev(resid);
-  const forecastPoints = [];
-  for (let off = 2; off <= 8; off++) {
-    const key = dayKeyOfMs(nowMs - DAY_MS + off * DAY_MS);
-    const v = Math.max(0, (reg.intercept + reg.slope * (m - 1 + off)) * dauIdx[wdOfKey(key)]);
-    forecastPoints.push({ key, v, lo: Math.max(0, v - 1.28 * sd), hi: v + 1.28 * sd });
-  }
-  const levelNow = mean(des.slice(-7)) || 1;
-  const slopePct = (reg.slope / levelNow) * 100;
-  const trend = { slope: reg.slope, slopePct, r2: reg.r2, dir: slopePct > 2 && reg.r2 > 0.25 ? 'up' : slopePct < -2 && reg.r2 > 0.25 ? 'down' : 'flat' };
-  const expectedToday = Math.max(0, (reg.intercept + reg.slope * m) * dauIdx[wdOfKey(dayKeys[todayI])]);
+  const outlook = forecast.peak
+    ? `Expect about ${fmtNum(Math.round(forecast.next))} active users per day over the next seven days, compared with ${fmtNum(Math.round(forecast.previous))} in the last seven full days. The highest estimate is ${fmtNum(forecast.peak.v)} on ${fmtDayLong(forecast.peak.key)}.`
+    : `Forecasts need ${minimumDays} consecutive complete days. There are ${forecast.days} available through yesterday.`;
 
   /* ---- anomalies (robust z-score on weekday-adjusted daily events) ---- */
   const adj = evC.map((v, i) => v / evIdx[wdOfKey(keysC[i])]);
@@ -382,8 +374,8 @@ function analyze(ins, dbUsers, feedbacks) {
   const scale = mad * 1.4826 || stdev(adj) || 1;
   const anomalies = adj.map((v, i) => {
     const expected = med * evIdx[wdOfKey(keysC[i])];
-    return { i, key: keysC[i], value: evC[i], expected, ratio: expected ? evC[i] / expected : 0, z: (v - med) / scale };
-  }).filter((a) => Math.abs(a.z) >= 2.8 && Math.max(a.value, a.expected) >= 15).sort((a, b) => Math.abs(b.z) - Math.abs(a.z));
+    return { i: i + recentStart, key: keysC[i], value: evC[i], expected, ratio: expected ? evC[i] / expected : 0, z: (v - med) / scale };
+  }).filter((a) => evC.length >= 14 && Math.abs(a.z) >= 2.8 && Math.max(a.value, a.expected) >= 15).sort((a, b) => Math.abs(b.z) - Math.abs(a.z));
 
   /* ---- rhythm: peak + quiet windows, weekday strength, dayparts ---- */
   const winSum = (start, len) => sum(Array.from({ length: len }, (_, i) => hourTotals[(start + i) % 24]));
@@ -502,7 +494,7 @@ function analyze(ins, dbUsers, feedbacks) {
     wau, wauDelta: delta(wau, wauPrev),
     mau,
     stickiness: mau ? (mean(dau.slice(-8, -1)) / mau) * 100 : 0,
-    events7: last7(evPerDay), eventsDelta: delta(last7(evPerDay), prev7(evPerDay)),
+    events7: last7(dailyEvents), eventsDelta: delta(last7(dailyEvents), prev7(dailyEvents)),
     signups7: last7(signups), signupsDelta: delta(last7(signups), prev7(signups)),
     oltRate: (dbUsers || []).length ? (oltLinked / dbUsers.length) * 100 : 0,
     medianSession: sessionStats.medianDur
@@ -538,25 +530,30 @@ function analyze(ins, dbUsers, feedbacks) {
   /* ---- insight generator ---- */
   const insights = [];
   const volConf = clamp(totalEvents / 1500, 0.15, 1);
-  const add = (severity, tag, title, body, conf) => insights.push({ id: insights.length, severity, tag, title, body, confidence: Math.round(clamp(conf, 5, 99)) });
+  const add = (severity, tag, title, body, priority) => insights.push({ id: insights.length, severity, tag, title, body, priority });
 
   if (!hasData) {
     add('warn', 'Data', 'The engine has nothing to learn from yet', 'No behaviour events were returned for this window. Check that /api/admin/insights is deployed and that the frontend is sending analytics events.', 30);
   } else {
     if (totalEvents < 300) add('info', 'Data', 'Low data volume: confidence is reduced', `Only ${fmtNum(totalEvents)} events in ${N} days. Patterns below are directional, not conclusive.`, 40);
-    if (ins.truncated) add('warn', 'Data', 'The model saw only the newest events', `${fmtNum(ins.totalInWindow)} events exist in this window; the newest ${fmtNum(totalEvents)} were analysed.`, 90);
+    if (ins.truncated) add('warn', 'Data', 'Individual activity history is limited', `${fmtNum(ins.totalInWindow)} events exist in this window; the detailed view includes the newest ${fmtNum(totalEvents)}. Daily forecasts use separate totals when available.`, 90);
 
     add('info', 'Rhythm', `Usage peaks ${fmtHour(peak.start)}–${fmtHour(peak.start + 3)} IST`, `${fmtPct(peak.share * 100)} of all activity lands in this 3-hour window. Post announcements and deadlines shortly before it for maximum visibility.`, 55 + volConf * 35);
     add('info', 'Rhythm', `Quietest window: ${fmtHour(quiet.start)}–${fmtHour(quiet.start + 2)} IST`, `Only ${fmtPct(quiet.share * 100, 1)} of traffic. This is the safest slot for deploys, restarts and heavy scrapes.`, 50 + volConf * 35);
 
-    if (worstWd && bestWd && worstWd.v > 0 && bestWd.v / worstWd.v >= 1.4 && complete >= 14) {
+    if (worstWd && bestWd && worstWd.v > 0 && bestWd.v / worstWd.v >= 1.4 && evC.length >= 14) {
       add('info', 'Seasonality', `${WD_FULL[bestWd.wd]} is ${(bestWd.v / worstWd.v).toFixed(1)}× busier than ${WD_FULL[worstWd.wd]}`, 'Weekday seasonality is strong enough that daily numbers should be compared with the same weekday, which is how the forecast and anomaly detector adjust.', 45 + volConf * 40);
     }
-    if (complete >= 10) {
-      if (trend.dir === 'up') add('good', 'Trend', `Daily active users are growing ~${trend.slopePct.toFixed(1)}% per day`, `Seasonality-adjusted trend over the last ${m} days (R² ${trend.r2.toFixed(2)}). Expected next week: ~${Math.round(mean(forecastPoints.map((p) => p.v)))} users/day.`, 40 + trend.r2 * 55);
-      else if (trend.dir === 'down') add('warn', 'Trend', `Daily active users are shrinking ~${Math.abs(trend.slopePct).toFixed(1)}% per day`, `Seasonality-adjusted trend over the last ${m} days (R² ${trend.r2.toFixed(2)}). Expected next week: ~${Math.round(mean(forecastPoints.map((p) => p.v)))} users/day.`, 40 + trend.r2 * 55);
-      else add('info', 'Trend', 'Daily active users are stable', `No statistically meaningful slope over ${m} days (R² ${trend.r2.toFixed(2)}). Expect ~${Math.round(mean(forecastPoints.map((p) => p.v)))} users/day next week.`, 45 + (1 - trend.r2) * 30);
-    }
+    if (forecast.peak) {
+      add('info', 'Forecast', 'Next seven days', outlook, 85);
+      const test = forecast.points[0].validation;
+      if (test && test.n >= 7 && test.mae > test.baseline) {
+        add('warn', 'Forecast', 'The weekly baseline had smaller errors at tomorrow’s lead time',
+          `The model missed by ${test.mae.toFixed(1)} users on average across ${test.n} past predictions. Repeating the same weekday from last week missed by ${test.baseline.toFixed(1)}. Treat the forecast cautiously.`, 95);
+      }
+    } else add('info', 'Forecast', 'Collecting complete days', outlook, 80);
+    if (returns) add('info', 'Retention', `About ${returns.expected} of ${returns.size} active users may return this week`,
+      `Last week, ${returns.returned} of ${returns.previous} came back. The current estimate uses ${returns.useModel ? 'a model trained on visit frequency, recency and volume' : 'the historical return rate'}.`, 80);
     anomalies.filter((a) => a.i >= N - 15).slice(0, 2).forEach((a) => {
       add(a.z > 0 ? 'good' : 'alert', 'Anomaly', `${fmtDayLong(a.key)}: activity was ${a.z > 0 ? a.ratio.toFixed(1) + '× above' : (a.ratio ? (1 / a.ratio).toFixed(1) + '× below' : 'far below')} normal`, `${fmtNum(a.value)} events vs ~${fmtNum(Math.round(a.expected))} expected for a ${WD_FULL[wdOfKey(a.key)]} (robust z = ${a.z.toFixed(1)}).${a.z > 0 ? ' Check what shipped or was announced that day.' : ' Check for downtime, a bad deploy, or an exam/holiday effect.'}`, 55 + Math.min(40, Math.abs(a.z) * 8));
     });
@@ -571,23 +568,26 @@ function analyze(ins, dbUsers, feedbacks) {
     if (w1.length) add(mean(w1) >= 50 ? 'good' : 'info', 'Retention', `Average week-1 retention is ${fmtPct(mean(w1))}`, `Across ${w1.length} signup cohort${w1.length > 1 ? 's' : ''} with a complete second week.`, 40 + Math.min(40, w1.length * 10));
     if (fb.items.length >= 5 && fb.neg / fb.items.length > 0.3) add('warn', 'Feedback', `${fmtPct((fb.neg / fb.items.length) * 100)} of feedback reads negative`, `Recurring words: ${fb.topics.slice(0, 4).map((t) => t.word).join(', ') || 'n/a'}.`, 45 + clamp(fb.items.length, 0, 40));
   }
-  insights.sort((a, b) => SEV[a.severity].rank - SEV[b.severity].rank || b.confidence - a.confidence);
+  insights.sort((a, b) => SEV[a.severity].rank - SEV[b.severity].rank || b.priority - a.priority);
 
   /* ---- "ask the engine" canned reasoning ---- */
   const nm = (u) => (userInfo.get(u.email) || {}).name || u.email;
   const qa = hasData ? [
     { q: 'When should I send an announcement?', a: `Aim for ${fmtHour(peak.start - 1)}–${fmtHour(peak.start)} IST, just before the peak window (${fmtHour(peak.start)}–${fmtHour(peak.start + 3)}). ${WD_FULL[bestWd.wd]} is the strongest day.` },
     { q: 'When is the safest time to deploy?', a: `${fmtHour(quiet.start)}–${fmtHour(quiet.start + 2)} IST carries only ${fmtPct(quiet.share * 100, 1)} of traffic. Avoid ${WD_FULL[bestWd.wd]} evenings.` },
-    { q: 'Who is about to churn?', a: atRisk.length ? `${atRisk.slice(0, 5).map((u) => `${nm(u)} (${Math.round(u.risk)}% risk, quiet ${u.recency}d vs usual ${u.avgGap ? u.avgGap.toFixed(1) : '?'}d gap)`).join('; ')}.` : 'Nobody with an established pattern is currently overdue. Good.' },
-    { q: 'What will traffic look like next week?', a: `~${Math.round(mean(forecastPoints.map((p) => p.v)))} active users/day (80% band ${Math.round(mean(forecastPoints.map((p) => p.lo)))}–${Math.round(mean(forecastPoints.map((p) => p.hi)))}); trend is ${trend.dir === 'up' ? 'rising' : trend.dir === 'down' ? 'falling' : 'flat'}. Busiest expected day: ${fmtDayLong(forecastPoints.slice().sort((a, b) => b.v - a.v)[0].key)}.` },
+    { q: 'Who is overdue for a visit?', a: atRisk.length ? `${atRisk.slice(0, 5).map((u) => `${nm(u)} (score ${Math.round(u.risk)}/100, quiet ${u.recency}d vs usual ${u.avgGap ? u.avgGap.toFixed(1) : '?'}d gap)`).join('; ')}.` : 'Nobody with an established pattern is currently overdue. Good.' },
+    { q: 'How many active users should I expect?', a: outlook },
+    { q: 'When could API requests peak?', a: forecasts.requests.peak
+      ? `The largest daily estimate is ${fmtNum(forecasts.requests.peak.v)} requests on ${fmtDayLong(forecasts.requests.peak.key)}. Daily totals cannot predict simultaneous users or server capacity.`
+      : 'The request logs need at least 14 consecutive complete days for a forecast.' },
     { q: 'What do users do first?', a: starts.length ? `${starts.map((s) => `${cap(s.label)} (${fmtPct(s.share * 100)})`).join(', ')} are the most common opening actions.` : 'Not enough session data yet.' },
     { q: 'Which features go together?', a: affinity.length ? affinity.slice(0, 3).map((p) => `${cap(p.a)} + ${cap(p.b)} (${p.lift.toFixed(1)}× lift)`).join('; ') + '.' : 'No pair is used together more than chance yet.' },
     { q: 'Who are my power users?', a: powerUsers.length ? `${powerUsers.slice(0, 5).map((u) => `${nm(u)} (${fmtNum(u.events)} events)`).join(', ')}.` : 'No activity yet.' }
   ] : [];
 
   return {
-    N, dayKeys, hasData, totalEvents, evPerDay, dau, signups, grid, hourTotals, dayHour, nameMeta, userMap, users, segOf, segments,
-    sessions, sessionStats, trend, forecast: { points: forecastPoints, expectedToday, sd }, anomalies, peak, quiet, evIdx, bestWd, worstWd, chrono,
+    N, dayKeys, hasData, totalEvents, evPerDay, dailyEvents, dau: dailyUsers, changes, signups, grid, hourTotals, dayHour, nameMeta, userMap, users, segOf, segments,
+    sessions, sessionStats, forecasts, forecast, returns, anomalies, peak, quiet, evIdx, bestWd, worstWd, chrono,
     edges: edges.slice(0, 10), path, exits, starts, affinity, seqSessions, cohorts, sections, oltEffect, kpi, atRisk, powerUsers, topEvents,
     insights, qa, fb, userInfo, todayI, funnel, radar, health, healthLabel, weakest
   };
@@ -743,13 +743,34 @@ select.ap-input{width:auto;height:42px;font-size:13px;font-weight:600;border-rad
 .ap-tip b{display:block;font-size:12.5px;margin-bottom:2px}
 .ap-legend{display:flex;gap:16px;font-size:12px;color:var(--mute);font-weight:600;flex-wrap:wrap}.ap-legend span{display:inline-flex;align-items:center;gap:6px}.ap-legend i{width:10px;height:10px;border-radius:3px;display:inline-block}
 
+.ap-predictions .ap-pills{margin:0;max-width:100%;flex-wrap:wrap}
+.ap-forecast-table{overflow-x:auto;margin:14px 0}
+.ap-forecast-table .ap-table :is(th,td){padding:10px 7px;white-space:nowrap}
+.ap-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(136px,100%),1fr));gap:10px}
+.ap-facts>div{padding:14px;background:rgba(255,255,255,.75);border-radius:18px;color:var(--mute);font-size:12px;font-weight:600;overflow-wrap:anywhere}
+.ap-facts b{display:block;color:var(--ink);font:800 21px Manrope,sans-serif;letter-spacing:-.6px;margin-top:5px}
+.ap-reading{font-size:14px;color:var(--ink2);line-height:1.6;margin:15px 0}
+.ap-days{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;margin:22px 0}
+.ap-days button{padding:10px 0;background:transparent;color:var(--mute);font-weight:700;display:flex;align-items:center;justify-content:flex-end;flex-direction:column;gap:8px;border:1px solid transparent;border-radius:18px;transition:background .25s}
+.ap-days button span{width:38%;max-width:38px;background:linear-gradient(180deg,#9be15d,#31bd88);border-radius:18px}
+.ap-days button strong{color:var(--ink);font-family:Manrope,sans-serif}
+.ap-days button:is([aria-pressed=true],:hover){background:#f1edff;color:#6450ba;border-color:#d4cafa}
+.ap-days button[aria-pressed=true] span{background:linear-gradient(180deg,#bfa4ff,#806be2)}
+.ap-accuracy{display:block;width:100%;margin:16px 0;fill:var(--mute);font-size:14px}
+.ap-audit{margin-top:16px;font-size:13px}
+.ap-audit summary{cursor:pointer;font-weight:700}
+@media(max-width:550px){
+ .ap-facts{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .ap-facts>div{padding:10px}.ap-facts b{font-size:17px}
+ .ap-days{gap:1px}.ap-days button{font-size:clamp(9px,2.7vw,12px)}
+ .ap-predictions .ap-pill{font-size:12px;padding:7px 10px}
+}
+
 /* insights */
 .ap-insight{display:grid;grid-template-columns:5px 1fr;gap:15px;background:rgba(255,255,255,.8);border:1px solid rgba(255,255,255,.95);border-radius:20px;padding:16px 18px;margin-bottom:12px;transition:transform .35s var(--ease),box-shadow .35s;animation:ap-rise .8s var(--ease) both}
 .ap-insight:hover{transform:translateX(4px);box-shadow:0 16px 30px -18px rgba(31,64,60,.4)}
 .ap-insight .bar{border-radius:5px}.ap-insight h4{margin:0 0 4px;font-size:14.5px;font-weight:800}.ap-insight p{margin:0;color:var(--ink2);font-size:13px}
 .ap-insight .meta{display:flex;gap:8px;align-items:center;margin-bottom:7px;flex-wrap:wrap}
-.ap-conf{display:inline-flex;gap:7px;align-items:center;font-size:11.5px;color:var(--mute);font-weight:700}
-.ap-conf i{display:block;width:56px;height:5px;background:rgba(14,17,22,.08);border-radius:9px;overflow:hidden}.ap-conf i b{display:block;height:100%;background:linear-gradient(90deg,var(--g1),var(--g2),var(--g3));border-radius:9px}
 .ap-q{height:36px;padding:0 15px;border-radius:18px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.07);color:#dfe6ea;font-size:12.5px;font-weight:600;transition:all .3s var(--ease)}
 .ap-q:hover{background:rgba(255,255,255,.16)}.ap-q.on{background:linear-gradient(135deg,var(--g1),var(--g2));border-color:transparent;color:#0E1116}
 .ap-answer{margin-top:16px;padding:16px 18px;border-radius:20px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);font-size:14px;color:#f1f5f7;min-height:56px;animation:ap-fade .5s var(--ease) both}
@@ -971,9 +992,9 @@ function HeroChart({ A }) {
   const total = R + fc.length;
   const W = 900, H = 330, L = 44, Rr = 44, T = 34, B = 34;
   const iw = W - L - Rr, ih = H - T - B;
-  const evs = A.evPerDay.slice(s), dau = A.dau.slice(s), keys = A.dayKeys.slice(s);
+  const evs = A.dailyEvents.slice(s), dau = A.dau.slice(s), keys = A.dayKeys.slice(s);
   const maxE = Math.max(...evs, 1) * 1.15;
-  const maxD = Math.max(...dau, ...fc.map((p) => p.hi), 1) * 1.2;
+  const maxD = Math.max(...dau, ...fc.map((p) => p.hi ?? p.v), 1) * 1.2;
   const x = (j) => L + (j + 0.5) * (iw / total);
   const yE = (v) => T + ih - (v / maxE) * ih;
   const yD = (v) => T + ih - (v / maxD) * ih;
@@ -981,8 +1002,8 @@ function HeroChart({ A }) {
   const line = curve(pts, true, T, T + ih);
   const area = `${line} L${x(R - 1)},${T + ih} L${x(0)},${T + ih} Z`;
   const fcPts = [[x(R - 1), yD(dau[R - 1])], ...fc.map((p, j) => [x(R + j), yD(p.v)])];
-  const hiPts = [[x(R - 1), yD(dau[R - 1])], ...fc.map((p, j) => [x(R + j), yD(p.hi)])];
-  const loPts = [[x(R - 1), yD(dau[R - 1])], ...fc.map((p, j) => [x(R + j), yD(p.lo)])].reverse();
+  const hiPts = [[x(R - 1), yD(dau[R - 1])], ...fc.map((p, j) => [x(R + j), yD(p.hi ?? p.v)])];
+  const loPts = [[x(R - 1), yD(dau[R - 1])], ...fc.map((p, j) => [x(R + j), yD(p.lo ?? p.v)])].reverse();
   const band = `${curve(hiPts, true, T, T + ih)} ${curve(loPts, false, T, T + ih)} Z`;
   const bw = clamp((iw / total) * 0.34, 5, 14);
   const anom = new Map(A.anomalies.filter((a) => a.i >= s).map((a) => [a.i - s, a]));
@@ -990,13 +1011,13 @@ function HeroChart({ A }) {
   const endFc = fcPts[fcPts.length - 1];
 
   let tip = null;
-  if (hover != null) {
+  if (hover != null && hover < total) {
     if (hover < R) {
       const a = anom.get(hover);
       tip = { title: fmtDayLong(keys[hover]) + (hover === R - 1 ? ' (today so far)' : ''), lines: [`${fmtNum(evs[hover])} events`, `${dau[hover]} active users`, `${A.signups[s + hover]} signups`].concat(a ? [`Anomaly ${a.z > 0 ? '+' : ''}${a.z.toFixed(1)}σ`] : []) };
     } else {
       const p = fc[hover - R];
-      tip = { title: `Forecast · ${fmtDayLong(p.key)}`, lines: [`~${Math.round(p.v)} users`, `80% band ${Math.round(p.lo)}–${Math.round(p.hi)}`] };
+      tip = { title: `Forecast · ${fmtDayLong(p.key)}`, lines: [`~${p.v} users`, p.lo == null ? 'Range pending' : `80% range ${p.lo}–${p.hi}`] };
     }
   }
   const tipLeft = hover != null ? clamp((x(hover) / W) * 100, 12, 88) : 0;
@@ -1008,7 +1029,7 @@ function HeroChart({ A }) {
           <span><i style={{ background: '#7BD84F' }} />Events up</span>
           <span><i style={{ background: '#F5A524' }} />Events down</span>
           <span><i style={{ background: 'linear-gradient(90deg,#9BE15D,#F2542D)' }} />Active users</span>
-          <span><i style={{ background: '#C9B8F5' }} />Forecast</span>
+          {fc.length > 0 && <span><i style={{ background: '#C9B8F5' }} />Forecast</span>}
         </div>
         <div className="ap-seg">{[7, 14, 30].map((r) => <button key={r} className={range === r ? 'on' : ''} onClick={() => { setRange(r); setHover(null); }}>{r}D</button>)}</div>
       </div>
@@ -1031,7 +1052,7 @@ function HeroChart({ A }) {
           <rect x={x(R) - iw / total / 2} y={T} width={iw - (x(R) - iw / total / 2 - L)} height={ih} rx="14" fill="#8B7CF6" opacity="0.06" />
           {hover != null && <line x1={x(hover)} x2={x(hover)} y1={T - 8} y2={T + ih} stroke="#0E1116" strokeOpacity=".35" strokeDasharray="3 4" />}
           {evs.map((v, j) => {
-            const prevV = j > 0 ? evs[j - 1] : A.evPerDay[s - 1] != null ? A.evPerDay[s - 1] : v;
+            const prevV = j > 0 ? evs[j - 1] : A.dailyEvents[s - 1] != null ? A.dailyEvents[s - 1] : v;
             const up = v >= prevV;
             return <rect key={j} className="ap-chart-bar" style={{ animationDelay: `${j * 25}ms` }} x={x(j) - bw / 2} y={yE(v)} width={bw} height={Math.max(3, T + ih - yE(v))} rx={bw / 2} fill={up ? '#7BD84F' : '#F5A524'} opacity={j === R - 1 ? 0.5 : 0.9} />;
           })}
@@ -1044,7 +1065,7 @@ function HeroChart({ A }) {
             <circle className="ap-halo" cx={lastX} cy={lastY} r="10" fill="#F2542D" opacity=".4" />
             <circle cx={lastX} cy={lastY} r="9" fill="#F2542D" stroke="#fff" strokeWidth="3.5" style={{ filter: 'drop-shadow(0 6px 10px rgba(242,84,45,.45))' }} />
           </g>
-          <circle cx={endFc[0]} cy={endFc[1]} r="8" fill="#B7BCC4" stroke="#fff" strokeWidth="3.5" />
+          {fc.length > 0 && <circle cx={endFc[0]} cy={endFc[1]} r="8" fill="#B7BCC4" stroke="#fff" strokeWidth="3.5" />}
           {Array.from({ length: total }, (_, j) => j).filter((j) => j % Math.ceil(total / 8) === 0 || j === total - 1).map((j) => (
             <text key={j} x={x(j)} y={H - 10} textAnchor="middle" fontSize="10.5" fill="#9AA7AD">{fmtDay(j < R ? keys[j] : fc[j - R].key)}</text>
           ))}
@@ -1181,14 +1202,180 @@ const TAB_META = {
   overview: ['Welcome back!', 'Platform statistics and health at a glance'],
   intel: ['Pattern Engine', 'Behavioural models that learn from your event stream'],
   timeline: ['Activity Timeline', 'Day-by-hour intensity, sessions and the raw event stream'],
-  users: ['Users', 'Segments, churn risk and individual behaviour'],
+  users: ['Users', 'Segments, inactivity scores and individual behaviour'],
   feedback: ['Feedback', 'Sentiment and recurring themes'],
   analytics: ['Analytics', 'API traffic, active users and feature usage'],
   network: ['Network Probe', 'Live API, database and attendance relay selection'],
   watcher: ['Assignment Watcher', 'McGraw Hill scraper and email alerts']
 };
 
-function Analytics({ data }) {
+const targets = { users: 'Active users', events: 'Events', requests: 'API requests' };
+const rangeText = p => p.lo == null ? 'Pending' : `${fmtNum(p.lo)}–${fmtNum(p.hi)}`;
+const decimal = x => x.toLocaleString('en-IN', { maximumFractionDigits: 1 });
+
+function ForecastTable({ series }) {
+  if (!series.today) return <Empty title="Collecting history" text={`${series.days} of ${minimumDays} consecutive full days recorded through yesterday. Days without logs are treated as missing.`} />;
+  return (
+    <div className="ap-forecast-table">
+      <table className="ap-table">
+        <thead><tr><th>Day</th><th>Estimate</th><th>80% range</th></tr></thead>
+        <tbody>
+          {[series.today, ...series.points].map(p => (
+            <tr key={p.key}>
+              <td>{p === series.today ? 'Today' : fmtDayLong(p.key)}</td>
+              <td><b>{fmtNum(p.v)}</b></td>
+              <td>{rangeText(p)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function ValidationChart({ tests }) {
+  const width = 600, height = 180, left = 52, right = width - 14;
+  const x = i => left + i * (right - left) / Math.max(1, tests.length - 1);
+  const max = Math.max(1, ...tests.flatMap(r => [r.actual, r.v]));
+  const y = value => 12 + (height - 42) * (1 - value / max);
+  const lines = [['actual', 'Actual', '#16985a'], ['v', 'Predicted', '#8270e5']];
+  return (
+    <>
+      <div className="ap-legend">
+        {lines.map(([key, label, color]) => <span key={key}><i style={{ background: color }} />{label}</span>)}
+      </div>
+      <svg viewBox={`0 0 ${width} ${height}`} className="ap-accuracy" role="img" aria-label="Past predictions compared with recorded totals">
+        {[0, 0.5, 1].map(r => <g key={r}>
+          <text x={left - 8} y={y(max * r) + 4} textAnchor="end">{Intl.NumberFormat('en', { notation: 'compact' }).format(Math.round(max * r))}</text>
+          <line x1={left} x2={right} y1={y(max * r)} y2={y(max * r)} stroke="#cedbd8" strokeDasharray="3 5" />
+        </g>)}
+        {lines.map(([key, , color]) => <g key={key}>
+          <polyline fill="none" stroke={color} strokeWidth="3" strokeLinejoin="round" strokeDasharray={key === 'v' ? '5 5' : undefined}
+            points={tests.map((r, i) => `${x(i)},${y(r[key])}`).join(' ')} />
+          {tests.map((r, i) => <circle key={r.key} cx={x(i)} cy={y(r[key])} r="3.5" fill={color}>
+            <title>{fmtDay(r.key)} · Actual {fmtNum(r.actual)} · Predicted {fmtNum(r.v)}</title>
+          </circle>)}
+        </g>)}
+        <text x={left} y={height - 6}>{fmtDay(tests[0].key)}</text>
+        <text x={right} y={height - 6} textAnchor="end">{fmtDay(tests.at(-1).key)}</text>
+      </svg>
+    </>
+  );
+}
+
+function ForecastValidation({ point, label }) {
+  const score = point.validation;
+  if (!score) return <Empty title="No completed tests yet" text="Past predictions can be checked once their target dates have passed." />;
+  const { mae, baseline, wape, bias, n, skill, covered, bands } = score;
+  const result = mae === baseline ? 'matches the weekly baseline'
+    : skill == null ? 'trails a perfect weekly baseline'
+      : `has ${decimal(Math.abs(skill))}% ${skill > 0 ? 'less' : 'more'} error than the weekly baseline`;
+  return (
+    <>
+      <div className="ap-facts">
+        <div>Average miss<b>{decimal(mae)}</b></div>
+        <div>Weekly baseline miss<b>{decimal(baseline)}</b></div>
+        <div>Weighted error<b>{wape == null ? '—' : fmtPct(wape, 1)}</b></div>
+        <div>Average bias<b>{bias > 0 ? '+' : ''}{decimal(bias)}</b></div>
+      </div>
+      <p className="ap-reading">Across {n} historical {n === 1 ? 'test' : 'tests'}, the forecast {result}. {n < 10 && 'This is a small sample.'}</p>
+      <ValidationChart tests={score.tests} />
+      <div className="ap-note">
+        Each test uses only earlier days. The baseline repeats the last known value for the same weekday.
+        {' '}Weighted error divides total absolute error by total observed volume. Positive bias means overprediction.
+        {' '}{bands ? `The 80% range contained the actual count in ${covered} of ${bands} tests with a range.` : 'Range coverage needs more history.'}
+      </div>
+      <details className="ap-audit">
+        <summary>Review {label.toLowerCase()} predictions</summary>
+        <div className="ap-forecast-table">
+          <table className="ap-table">
+            <thead><tr><th>Day</th><th>Predicted</th><th>Actual</th><th>Difference</th></tr></thead>
+            <tbody>{[...score.tests].reverse().map(r => <tr key={r.key}><td>{fmtDay(r.key)}</td><td>{fmtNum(r.v)}</td><td>{fmtNum(r.actual)}</td><td>{fmtNum(r.v - r.actual)}</td></tr>)}</tbody>
+          </table>
+        </div>
+      </details>
+    </>
+  );
+}
+
+function PredictionPanel({ A }) {
+  const [metric, setMetric] = useState('users');
+  const [selected, setSelected] = useState(0);
+  const series = A.forecasts[metric];
+  const point = series.points[selected];
+  const label = targets[metric];
+  const returns = A.returns;
+  const delta = pctDelta(series.next, series.previous);
+  return (
+    <div className="ap-12 ap-predictions">
+      <Panel className="c12" title="Demand forecast" icon={Brain}
+        sub={`${series.days} complete days · IST · ${metric === 'requests' ? 'Request logs' : A.forecasts.aggregate ? 'Daily totals' : 'Available event history'}`}
+        right={<div className="ap-pills">{Object.entries(targets).map(([key, name]) =>
+          <button key={key} className={`ap-pill ${metric === key ? 'on' : ''}`} aria-pressed={metric === key} onClick={() => setMetric(key)}>{name}</button>)}</div>}>
+        {point ? <>
+          <div className="ap-facts">
+            <div>Next 7 days · avg<b>{decimal(series.next)}</b></div>
+            <div>Last 7 full days · avg<b>{decimal(series.previous)}</b></div>
+            <div>Expected change<b>{delta == null ? '—' : `${delta > 0 ? '+' : ''}${fmtPct(delta, 1)}`}</b></div>
+            <div>Highest estimate<b>{fmtDay(series.peak.key)} · {fmtNum(series.peak.v)}</b></div>
+          </div>
+          <div className="ap-days" aria-label="Select a forecast date">
+            {series.points.map((p, i) => <button key={p.key} aria-pressed={i === selected}
+              aria-label={`${fmtDayLong(p.key)}, ${fmtNum(p.v)} ${label.toLowerCase()}`} onClick={() => setSelected(i)}>
+              <strong>{Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(p.v)}</strong>
+              <span style={{ height: 6 + 72 * p.v / Math.max(1, series.peak.v) }} />
+              {WD[wdOfKey(p.key)]}
+            </button>)}
+          </div>
+          <div className="ap-reading" aria-live="polite"><b>{fmtDayLong(point.key)}</b> · {fmtNum(point.v)} {label.toLowerCase()}.
+            {' '}{point.lo == null ? 'The range needs at least 10 past errors for this lead time.' : `Estimated 80% range of ${rangeText(point)} based on past errors.`}
+          </div>
+          <div className="ap-note">Select a day to see its accuracy and model weights. Today is excluded from training.
+            {' '}{metric === 'requests' ? 'Daily requests exclude admin, analytics and attendance progress. These totals do not measure concurrency or capacity.' : 'Holidays, exams and outages can change demand unexpectedly.'}
+          </div>
+        </> : <ForecastTable series={series} />}
+      </Panel>
+      {point && <>
+        <Panel className="c7" icon={Target} title="Predicted vs actual" sub={`${label} · ${selected === 0 ? 'Tomorrow' : `${selected + 1} days from today`} · Rolling backtest`}>
+          <ForecastValidation point={point} label={label} />
+        </Panel>
+        <Panel className="c5" icon={Layers} title="How the forecast was made" sub={`Model weights for ${fmtDayLong(point.key)}`}>
+          <BarList rows={point.weights.map((w, j) => ({ label: models[j], v: w * 100, display: fmtPct(w * 100, 1) }))} max={100} />
+          <div className="ap-note">Weights adapt to recent errors for this lead time. Ridge regression learns from prior weeks, recent volume and trends once there are enough training examples. Weights indicate influence, not accuracy.</div>
+          <ForecastTable series={series} />
+        </Panel>
+      </>}
+      {A.changes.length > 0 && <Panel className="c12" title="What changed this week?" icon={Activity}
+        sub="Largest changes in recorded actions across the last two complete seven-day periods">
+        <div className="ap-forecast-table">
+          <table className="ap-table">
+            <thead><tr><th>Action</th><th>Previous</th><th>Latest</th><th>Change</th></tr></thead>
+            <tbody>{A.changes.map(row => <tr key={row.key}>
+              <td>{cap(row.label)}</td><td>{fmtNum(row.before)}</td><td>{fmtNum(row.after)}</td>
+              <td style={{ color: row.change > 0 ? '#157548' : row.change < 0 ? '#b34324' : 'var(--mute)' }}>
+                <b>{row.change > 0 ? '+' : ''}{fmtNum(row.change)}</b>
+              </td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+      </Panel>}
+      <Panel className="c12" title="Weekly return forecast" icon={Repeat} sub="Last week’s active users expected to return in the seven days starting today">
+        {returns ? <>
+          <div className="ap-facts">
+            <div>Active last week<b>{fmtNum(returns.size)}</b></div>
+            <div>Expected to return<b>{fmtNum(returns.expected)}</b></div>
+            <div>Expected return rate<b>{fmtPct(100 * returns.expected / returns.size, 1)}</b></div>
+            <div>Previous return rate<b>{fmtPct(100 * returns.returned / returns.previous, 1)}</b></div>
+          </div>
+          <p className="ap-reading">{returns.useModel ? 'A logistic regression uses visit frequency, recency and event volume.' : 'The historical return rate performed as well as or better than the trained model, so it supplies this estimate.'}</p>
+          <div className="ap-note">Tested on {returns.heldOut} active users in one later week. Mean squared probability error (Brier score) was {returns.brier.toFixed(3)} for regression and {returns.baseline.toFixed(3)} for the baseline. Lower is better.</div>
+        </> : <div className="ap-note">Needs 28 consecutive full days of detailed activity, at least 20 active users in each of the last three weeks and an untruncated event history.</div>}
+      </Panel>
+    </div>
+  );
+}
+
+function Analytics({ data, A }) {
   const { traffic = [], dau = [], features = [], interactions = [] } = data.analytics || {};
   const [title, subtitle] = TAB_META.analytics;
   const totals = [
@@ -1209,6 +1396,7 @@ function Analytics({ data }) {
           ))}
         </div>
       </div>
+      <PredictionPanel A={A} />
       <div className="ap-grid ap-2">
         <Panel title="API requests" icon={Activity} sub="Last seven days grouped by UTC date">
           <BarList rows={traffic.map(day => ({ label: fmtDayLong(day.date), v: day.hits }))} />
@@ -1327,7 +1515,7 @@ function AdminPortal() {
               <ul>
                 <li><span className="ic"><Brain size={19} /></span>Behavioural pattern detection</li>
                 <li><span className="ic"><TrendingUp size={19} /></span>Seasonal forecasting &amp; anomaly alerts</li>
-                <li><span className="ic"><Users size={19} /></span>Segments &amp; churn-risk scoring</li>
+                <li><span className="ic"><Users size={19} /></span>Segments &amp; return forecasts</li>
                 <li><span className="ic"><GitBranch size={19} /></span>Session journeys &amp; timelines</li>
               </ul>
             </div>
@@ -1385,7 +1573,7 @@ function Dashboard({ adminPassword, logout }) {
     async function load() {
       const [dashboard, stream] = await Promise.allSettled([
         axios.post(API_BASE_URL + '/api/admin/data', body, config),
-        axios.post(API_BASE_URL + '/api/admin/insights', { ...body, days: 30 }, config)
+        axios.post(API_BASE_URL + '/api/admin/insights', { ...body, days: 30, includeHistory: true }, config)
       ]);
       if (controller.signal.aborted) return;
       if (dashboard.status === 'fulfilled' && Array.isArray(dashboard.value.data?.users)) {
@@ -1471,7 +1659,6 @@ function Dashboard({ adminPassword, logout }) {
         <div className="meta">
           <span className="ap-badge" style={{ background: `${SEV[it.severity].color}22`, color: SEV[it.severity].color }}>{SEV[it.severity].label}</span>
           <span className="ap-badge" style={{ background: 'rgba(14,17,22,.06)', color: 'var(--ink2)' }}>{it.tag}</span>
-          <span className="ap-conf" title="Statistical confidence in this finding">confidence {it.confidence}% <i><b style={{ width: `${it.confidence}%` }} /></i></span>
         </div>
         <h4>{it.title}</h4>
         <p>{it.body}</p>
@@ -1508,15 +1695,16 @@ function Dashboard({ adminPassword, logout }) {
         </Panel>
 
         {noEvents ? <NoData className="c7" /> : (
-          <Panel className="c7" title="Activity, forecast & anomalies" icon={TrendingUp} sub="Capsules are daily events, the curve is daily active users, dotted purple is the 7-day forecast">
+          <Panel className="c7" title="Activity, forecast & anomalies" icon={TrendingUp} sub={A.forecast.peak ? 'Daily events, active users and the seven-day forecast in purple' : 'Daily events and active users. Waiting for 14 consecutive full days to forecast.'}>
             <HeroChart A={A} />
+            <button className="ap-btn" onClick={() => { setTab('intel'); setIntelTab('predictions'); }}><Brain size={15} />Explore predictions</button>
           </Panel>
         )}
       </div>
 
       <div className="ap-12">
         <Panel className="c4"><Ticker id="dau" label="Daily active users" value={K.activeToday} delta={pctDelta(sum(A.dau.slice(-7)), sum(A.dau.slice(-14, -7)))} series={A.dau.slice(-14)} color="#2FBF71" /></Panel>
-        <Panel className="c4"><Ticker id="ev" label="Events (7d)" value={K.events7} delta={K.eventsDelta} series={A.evPerDay.slice(-14)} color="#F5A524" /></Panel>
+        <Panel className="c4"><Ticker id="ev" label="Events (7d)" value={K.events7} delta={K.eventsDelta} series={A.dailyEvents.slice(-14)} color="#F5A524" /></Panel>
         <Panel className="c4"><Ticker id="su" label="Signups (7d)" value={K.signups7} delta={K.signupsDelta} series={A.signups.slice(-14)} color="#4C8DF6" /></Panel>
       </div>
 
@@ -1587,11 +1775,12 @@ function Dashboard({ adminPassword, logout }) {
       {noEvents ? <NoData /> : (
         <>
           <div className="ap-pills">
-            {[['insights', 'Insights', Sparkles], ['rhythm', 'Rhythm', Clock], ['segments', 'Segments & churn', Users], ['journeys', 'Journeys', GitBranch], ['retention', 'Retention', Repeat]].map(([id, label, Icon]) => (
+            {[['insights', 'Insights', Sparkles], ['predictions', 'Predictions', Brain], ['rhythm', 'Rhythm', Clock], ['segments', 'Segments & churn', Users], ['journeys', 'Journeys', GitBranch], ['retention', 'Retention', Repeat]].map(([id, label, Icon]) => (
               <button key={id} className={`ap-pill ${intelTab === id ? 'on' : ''}`} onClick={() => setIntelTab(id)}><Icon size={14} />{label}</button>
             ))}
           </div>
 
+          {intelTab === 'predictions' && <PredictionPanel A={A} />}
           {intelTab === 'insights' && (
             <div className="ap-12">
               <div className="c8" style={{ display: 'grid', gap: 20, alignContent: 'start' }}>
@@ -1601,21 +1790,14 @@ function Dashboard({ adminPassword, logout }) {
                   </div>
                   <div className="ap-answer" key={qaIdx}>{A.qa[qaIdx] && A.qa[qaIdx].a}</div>
                 </Panel>
-                <Panel title={`Findings (${A.insights.length})`} icon={Sparkles} sub="Ranked by severity, then confidence">
+                <Panel title={`Findings (${A.insights.length})`} icon={Sparkles} sub="Ranked by severity and priority">
                   {A.insights.map((it, i) => <InsightCard key={it.id} it={it} i={i} />)}
                 </Panel>
               </div>
               <div className="c4" style={{ display: 'grid', gap: 20, alignContent: 'start' }}>
-                <Panel title="7-day forecast" icon={TrendingUp} sub={`Trend ${A.trend.dir === 'up' ? '▲ rising' : A.trend.dir === 'down' ? '▼ falling' : '▬ flat'} · R² ${A.trend.r2.toFixed(2)}`}>
-                  <div style={{ overflowX: 'auto' }}>
-                    <table className="ap-table">
-                      <thead><tr><th>Day</th><th>Users</th><th>80% band</th></tr></thead>
-                      <tbody>
-                        <tr><td>Today (so far {A.dau[A.todayI]})</td><td><b>~{Math.round(A.forecast.expectedToday)}</b></td><td>expected</td></tr>
-                        {A.forecast.points.map((p) => <tr key={p.key}><td>{fmtDayLong(p.key)}</td><td><b>{Math.round(p.v)}</b></td><td style={{ color: 'var(--mute)' }}>{Math.round(p.lo)}–{Math.round(p.hi)}</td></tr>)}
-                      </tbody>
-                    </table>
-                  </div>
+                <Panel title="7-day forecast" icon={TrendingUp} sub="Daily active users · IST">
+                  <ForecastTable series={A.forecast} />
+                  <button className="ap-btn" onClick={() => setIntelTab('predictions')}><Brain size={15} />Check accuracy</button>
                 </Panel>
                 <Panel title="Anomalies" icon={ShieldAlert} sub="Robust z-score on weekday-adjusted volume">
                   {A.anomalies.length ? A.anomalies.slice(0, 6).map((a) => (
@@ -1623,7 +1805,7 @@ function Dashboard({ adminPassword, logout }) {
                       <div><b>{fmtDayLong(a.key)}</b><div style={{ fontSize: 12, color: 'var(--mute)' }}>{fmtNum(a.value)} events vs ~{fmtNum(Math.round(a.expected))} expected</div></div>
                       <span className="ap-badge" style={{ background: a.z > 0 ? '#2FBF7122' : '#F2542D22', color: a.z > 0 ? '#17935a' : '#d6401d' }}>{a.z > 0 ? '▲' : '▼'} {Math.abs(a.z).toFixed(1)}σ</span>
                     </div>
-                  )) : <Empty title="Nothing unusual" text="Every recent day sits within its normal range." />}
+                  )) : <Empty title="Nothing unusual" text="No outliers detected. This check needs 14 consecutive complete days." />}
                 </Panel>
               </div>
             </div>
@@ -1679,14 +1861,14 @@ function Dashboard({ adminPassword, logout }) {
                 </div>
               </Panel>
               <div className="ap-grid ap-2">
-                <Panel title="Churn watchlist" icon={ShieldAlert} sub="Users overdue relative to their own visit rhythm (needs 3+ active days)">
+                <Panel title="Churn watchlist" icon={ShieldAlert} sub="Visit delay scored from 0 to 100 relative to usual gaps. Requires 3 active days.">
                   {A.atRisk.length ? (
                     <div style={{ overflowX: 'auto' }}>
-                      <table className="ap-table"><thead><tr><th>User</th><th>Quiet</th><th>Usual gap</th><th>Risk</th></tr></thead>
+                      <table className="ap-table"><thead><tr><th>User</th><th>Quiet</th><th>Usual gap</th><th>Score</th></tr></thead>
                         <tbody>{A.atRisk.slice(0, 8).map((u) => (
                           <tr key={u.email} className="row" onClick={() => setSelectedUser(u.email)}>
                             <td><b>{nameOf(u.email)}</b></td><td>{u.recency}d</td><td>{u.avgGap ? `${u.avgGap.toFixed(1)}d` : '—'}</td>
-                            <td><span className="ap-meter"><i style={{ width: `${u.risk}%`, background: u.risk > 75 ? '#F2542D' : '#F5A524' }} /></span> {Math.round(u.risk)}%</td>
+                            <td><span className="ap-meter"><i style={{ width: `${u.risk}%`, background: u.risk > 75 ? '#F2542D' : '#F5A524' }} /></span> {Math.round(u.risk)}/100</td>
                           </tr>))}</tbody></table>
                     </div>
                   ) : <Empty title="No one overdue" text="Everyone with an established pattern is on schedule." />}
@@ -1868,14 +2050,14 @@ function Dashboard({ adminPassword, logout }) {
             <Radio size={14} />Online now
           </button>
           <select className="ap-input" value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
-            <option value="recent">Sort: last active</option><option value="events">Sort: events</option><option value="risk">Sort: churn risk</option>
+            <option value="recent">Sort: last active</option><option value="events">Sort: events</option><option value="risk">Sort: inactivity</option>
           </select>
           <div className="ap-seg" style={{ flexWrap: 'wrap' }}>{['All', ...Object.keys(SEGMENTS)].map((s) => <button key={s} className={segFilter === s ? 'on' : ''} onClick={() => setSegFilter(s)}>{s}</button>)}</div>
         </div>
         <Panel title={`${rows.length} user${rows.length === 1 ? '' : 's'}`} icon={Users}>
           <div style={{ overflow: 'auto' }}>
             <table className="ap-table">
-              <thead><tr><th>User</th><th>Segment</th><th>Sec</th><th>Events</th><th>Active days</th><th>30-day activity</th><th>Churn risk</th><th>Last active</th></tr></thead>
+              <thead><tr><th>User</th><th>Segment</th><th>Sec</th><th>Events</th><th>Active days</th><th>30-day activity</th><th>Inactivity score</th><th>Last active</th></tr></thead>
               <tbody>
                 {rows.slice(0, userLimit).map(({ db, us, seg }) => (
                   <tr key={db._id || db.email} className="row" onClick={() => setSelectedUser(db.email)}>
@@ -1887,7 +2069,7 @@ function Dashboard({ adminPassword, logout }) {
                     <td>{us ? fmtNum(us.events) : 0}</td>
                     <td>{us ? us.activeDays : 0}</td>
                     <td>{us ? <Spark values={us.dayCounts} color={SEGMENTS[seg].color} w={110} h={34} id={`u${db._id || db.email}`} /> : <span style={{ color: 'var(--faint)' }}>—</span>}</td>
-                    <td>{us && us.riskConfident ? <><span className="ap-meter"><i style={{ width: `${us.risk}%`, background: us.risk > 75 ? '#F2542D' : us.risk > 45 ? '#F5A524' : '#2FBF71' }} /></span> <span style={{ fontSize: 12 }}>{Math.round(us.risk)}%</span></> : <span style={{ color: 'var(--faint)', fontSize: 12 }}>n/a</span>}</td>
+                    <td>{us && us.riskConfident ? <><span className="ap-meter"><i style={{ width: `${us.risk}%`, background: us.risk > 75 ? '#F2542D' : us.risk > 45 ? '#F5A524' : '#2FBF71' }} /></span> <span style={{ fontSize: 12 }}>{Math.round(us.risk)}/100</span></> : <span style={{ color: 'var(--faint)', fontSize: 12 }}>n/a</span>}</td>
                     <td style={{ color: 'var(--mute)', whiteSpace: 'nowrap' }}>{timeAgo(db.lastActive)}</td>
                   </tr>
                 ))}
@@ -2004,10 +2186,10 @@ function Dashboard({ adminPassword, logout }) {
               <>
                 <div className="ap-prof"><b>Behaviour profile:</b> {us.daypart || 'Mixed-hours'} user who shows up {freq} ({us.activeDays} of {A.N} days), averaging {(us.sessionCount / Math.max(1, us.activeDays)).toFixed(1)} sessions per active day with a typical session of {fmtDur(us.avgSession)}.
                   {us.topNames[0] && <> Favourite area: <b style={{ textTransform: 'capitalize' }}>{us.topNames[0].label}</b>.</>}
-                  {us.riskConfident ? <> Churn risk is <b>{us.risk < 25 ? 'low' : us.risk < 55 ? 'moderate' : 'high'}</b> ({Math.round(us.risk)}%): last seen {us.recency === 0 ? 'today' : `${us.recency}d ago`} against a usual {us.avgGap ? us.avgGap.toFixed(1) : '?'}d gap.</> : <> Not enough history (3+ active days) to score churn risk.</>}
+                  {us.riskConfident ? <> Inactivity score is <b>{us.risk < 25 ? 'low' : us.risk < 55 ? 'moderate' : 'high'}</b> ({Math.round(us.risk)}/100): last seen {us.recency === 0 ? 'today' : `${us.recency}d ago`} against a usual {us.avgGap ? us.avgGap.toFixed(1) : '?'}d gap.</> : <> Not enough history (3+ active days) to score visit delays.</>}
                 </div>
                 <div className="ap-grid ap-3">
-                  {stat('Events', fmtNum(us.events))}{stat('Sessions', us.sessionCount)}{stat('Churn risk', us.riskConfident ? `${Math.round(us.risk)}%` : 'n/a')}
+                  {stat('Events', fmtNum(us.events))}{stat('Sessions', us.sessionCount)}{stat('Inactivity score', us.riskConfident ? `${Math.round(us.risk)}/100` : 'n/a')}
                 </div>
                 <div className="ap-grid ap-2">
                   <Panel title="30-day activity" icon={Calendar}>
@@ -2070,6 +2252,7 @@ function Dashboard({ adminPassword, logout }) {
           </div>}
         </div>
         <div className="ap-page" key={`${tab}`}>
+          {!independent && insights?.truncated && <div className="ap-alert warn"><AlertCircle size={16} />User and session details cover only the newest {fmtNum(insights.events.length)} events. {A?.forecasts.aggregate ? 'Forecasts use full daily totals.' : 'Forecasts exclude the clipped day.'}</div>}
           {!independent && insightsError && <div className="ap-alert warn"><AlertCircle size={16} />{insightsError}</div>}
           {!independent && error && <div className="ap-alert err"><AlertCircle size={16} />{error}</div>}
           {!independent && !data && refreshing && <div className="ap-chip" role="status"><Loader2 size={16} className="ap-spin" />Loading dashboard…</div>}
@@ -2077,7 +2260,7 @@ function Dashboard({ adminPassword, logout }) {
             <div className="ap-hd"><div><h1>{title}</h1><p>{subtitle}</p></div></div>
             <NetworkProbe password={adminPassword} />
           </>}
-          {tab === 'analytics' && data && <Analytics data={data} />}
+          {tab === 'analytics' && data && <Analytics data={data} A={A} />}
           {/* called as functions (not <Components/>) so inputs keep focus between renders */}
           {data && tab === 'overview' && Overview()}
           {data && tab === 'intel' && Intel()}

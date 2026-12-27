@@ -1753,13 +1753,41 @@ const mheAdminAuthorized = (req, res) => {
 
 const INSIGHTS_EVENT_LIMIT = 60000;
 
+// Only aggregate completed IST days. Nothing identifying leaves this query.
+// Keep the hot path for student requests independent of admin forecasting.
+let forecastCache;
+async function dailyForecastHistory(now) {
+    const offset = 19800000;
+    const day = 86400000;
+    const end = Math.floor((now + offset) / day) * day - offset;
+    if (forecastCache?.end === end) return forecastCache.result;
+    const result = AnalyticsEvent.aggregate([
+        { $match: { timestamp: { $gte: new Date(end - 89 * day), $lt: new Date(end) },
+            userEmail: { $type: 'string', $ne: '' } } },
+        { $group: { _id: {
+            date: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp', timezone: 'Asia/Kolkata' } },
+            user: '$userEmail'
+        }, events: { $sum: 1 } } },
+        { $group: { _id: '$_id.date', users: { $sum: 1 }, events: { $sum: '$events' } } },
+        { $sort: { _id: 1 } },
+        { $project: { _id: 0, date: '$_id', users: 1, events: 1 } }
+    ]).option({ maxTimeMS: 8000 }).exec().catch(() => {
+        if (forecastCache?.end === end) forecastCache = null;
+        console.warn('[Admin Insights] Daily aggregation unavailable, falling back to the event window.');
+        return null;
+    });
+    forecastCache = { end, result };
+    return result;
+}
+
 app.post('/api/admin/insights', mheAdminLimiter, async (req, res) => {
     if (!mheAdminAuthorized(req, res)) return;
     try {
         const days = Math.min(Math.max(parseInt(req.body.days, 10) || 30, 7), 90);
-        const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+        const now = Date.now();
+        const since = new Date(now - days * 24 * 60 * 60 * 1000);
 
-        const [totalInWindow, raw, traffic] = await Promise.all([
+        const [totalInWindow, raw, traffic, daily] = await Promise.all([
             AnalyticsEvent.countDocuments({ timestamp: { $gte: since } }),
             AnalyticsEvent.find({ timestamp: { $gte: since } })
                 .sort({ timestamp: -1 })
@@ -1770,7 +1798,8 @@ app.post('/api/admin/insights', mheAdminLimiter, async (req, res) => {
                 { $match: { timestamp: { $gte: since } } },
                 { $group: { _id: { $dateToString: { format: "%Y-%m-%dT%H", date: "$timestamp", timezone: "Asia/Kolkata" } }, hits: { $sum: 1 } } },
                 { $sort: { _id: 1 } }
-            ])
+            ]),
+            req.body.includeHistory === true ? dailyForecastHistory(now) : undefined
         ]);
 
         const users = [];
@@ -1794,7 +1823,8 @@ app.post('/api/admin/insights', mheAdminLimiter, async (req, res) => {
             success: true,
             days,
             since,
-            serverTime: new Date().toISOString(),
+            serverTime: new Date(now).toISOString(),
+            daily,
             totalInWindow,
             truncated: totalInWindow > INSIGHTS_EVENT_LIMIT,
             users,
