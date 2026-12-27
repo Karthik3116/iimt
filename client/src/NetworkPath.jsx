@@ -11,7 +11,7 @@ const roles = ['primary', 'secondary'];
 const roleNames = { primary: 'Primary', secondary: 'Secondary', standalone: 'Standalone' };
 
 function time(value) {
-  return new Date(value).toLocaleTimeString();
+  return new Date(value).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' });
 }
 
 function healthLabel(info) {
@@ -73,9 +73,9 @@ export default function NetworkPath({ routing, stale, live }) {
     ? 'Last fetch ' + (last.success ? 'succeeded' : 'failed') + ' · ' + time(last.at)
     : 'No fetch recorded on this route';
   return (
-    <section className="admin-panel net-map" aria-label="Selected network path">
-      <div className="panel-header">
-        <h3 className="panel-title"><Network size={20} color="var(--accent)" />Network path</h3>
+    <section className="ap-panel net-map" aria-label="Selected network path">
+      <div className="ap-ph">
+        <h3><Network size={18} />Network path</h3>
         <span role="status" className={current && live ? 'net-badge net-live' : 'net-badge'}>
           {stale ? (routing ? 'Stale data' : 'Unavailable') : !routing ? 'Connecting…' : live ? 'Live · 10s' : 'Paused'}
         </span>
@@ -105,9 +105,9 @@ export default function NetworkPath({ routing, stale, live }) {
 
 function ServicePanel({ title, icon: Icon, urls, health, selected, children }) {
   return (
-    <section className="admin-panel net-services" aria-label={title}>
-      <div className="panel-header">
-        <h3 className="panel-title"><Icon size={20} color="var(--accent)" />{title}</h3>
+    <section className="ap-panel net-services" aria-label={title}>
+      <div className="ap-ph">
+        <h3><Icon size={18} />{title}</h3>
       </div>
       {roles.map(role => {
         const info = health?.[role];
@@ -194,18 +194,18 @@ export function NetworkProbe({ password }) {
   return (
     <div className="net-probe">
       <div className="net-toolbar">
-        <span><Clock size={16} />{routing ? 'Updated ' + time(routing.checkedAt) : 'Waiting for route data'}</span>
-        <div className="panel-actions">
-          <button className="filter-btn" onClick={() => setLive(value => !value)}>
+        <span><Clock size={16} />{routing ? 'Updated ' + time(routing.checkedAt) + ' IST' : 'Waiting for route data'}</span>
+        <div className="net-actions">
+          <button className="ap-btn" onClick={() => setLive(value => !value)}>
             {live ? <Pause size={15} /> : <Play size={15} />}{live ? 'Pause' : 'Resume'}
           </button>
-          <button className="filter-btn net-probe-btn" onClick={() => refresh(true)} disabled={!!busy}>
-            {busy === 'probe' ? <Loader2 size={17} className="lucide-spin" /> : <Radio size={17} />}
+          <button className="ap-btn dark" onClick={() => refresh(true)} disabled={!!busy}>
+            {busy === 'probe' ? <Loader2 size={17} className="ap-spin" /> : <Radio size={17} />}
             {busy === 'probe' ? 'Probing…' : 'Probe Now'}
           </button>
         </div>
       </div>
-      {error && <div role="alert" className="net-error"><AlertCircle size={18} />{error}</div>}
+      {error && <div role="alert" className="ap-alert err"><AlertCircle size={18} />{error}</div>}
       <div className="net-grid">
         <NetworkPath routing={routing} stale={!!error} live={live} />
         <div className="net-details">

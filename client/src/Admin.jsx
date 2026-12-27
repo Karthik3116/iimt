@@ -5,13 +5,11 @@ import {
   MessageSquare, LogOut, Loader2, X, Calendar, Clock, Search, BarChart3,
   AlertCircle, ArrowUpRight, ArrowDownRight, Zap, Radio, Mail, Hexagon, Brain,
   Sparkles, Flame, Target, Layers, RefreshCw, Send, Play, ShieldAlert, GitBranch,
-  Moon, Sun, UserPlus, Repeat
+  Moon, Sun, Network, Repeat
 } from 'lucide-react';
 
-const API_BASE_URL =
-  (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_BASE_URL) ||
-  (typeof process !== 'undefined' && process.env && process.env.REACT_APP_API_BASE_URL) ||
-  'http://localhost:5000';
+import { API_BASE_URL } from './config';
+import { NetworkProbe } from './NetworkPath';
 
 /* ============================================================================
    1. SMALL HELPERS
@@ -325,7 +323,6 @@ function analyze(ins, dbUsers, feedbacks) {
 
   /* ---- k-means segmentation ---- */
   const segOf = new Map();
-  let segments = [];
   if (users.length) {
     const raw = users.map((u) => [Math.log1p(u.events), u.activeDays, 1 - u.recency / Math.max(1, N - 1), Math.log1p(u.sessionCount)]);
     const mins = raw[0].map((_, x) => Math.min(...raw.map((r) => r[x])));
@@ -341,7 +338,7 @@ function analyze(ins, dbUsers, feedbacks) {
   }
   (dbUsers || []).forEach((u) => { if (!segOf.has(u.email)) segOf.set(u.email, 'Dormant'); });
   const totalUsersAll = (dbUsers || []).length || users.length;
-  segments = Object.keys(SEGMENTS).map((name) => {
+  const segments = Object.keys(SEGMENTS).map((name) => {
     const members = name === 'Dormant' ? (dbUsers || []).filter((u) => !userMap.has(u.email)) : users.filter((u) => u.segment === name);
     return {
       name,
@@ -639,7 +636,7 @@ const css = `
 .ap-draw{stroke-dasharray:1;stroke-dashoffset:0;animation:ap-draw 1.6s var(--ease) both}
 .ap-grow{animation:ap-grow 1.1s var(--ease) both}
 .ap-growy{transform-origin:center;transform-box:fill-box;animation:ap-growy 1.1s var(--ease) both}
-.ap-bar{transform-origin:bottom;transform-box:fill-box;animation:ap-bar .9s var(--ease) both}
+.ap-chart-bar{transform-origin:bottom;transform-box:fill-box;animation:ap-bar .9s var(--ease) both}
 .ap-halo{transform-origin:center;transform-box:fill-box;animation:ap-halo 2.2s ease-out infinite}
 
 /* ---- shell: floating rail + self-scrolling main ---- */
@@ -825,16 +822,37 @@ select.ap-input{width:auto;height:42px;font-size:13px;font-weight:600;border-rad
 .ap-login-card{background:rgba(255,255,255,.82);backdrop-filter:blur(24px);border:1px solid #fff;border-radius:36px;padding:42px;box-shadow:0 40px 80px -30px rgba(31,64,60,.4);animation:ap-rise 1s var(--ease) both}
 .ap-login-card h2{margin:18px 0 6px;font-size:28px;font-weight:800}
 
+.ap-rail{overflow-y:auto;scrollbar-width:none}
+.ap-ni,.ap-logo{flex-shrink:0}
+.ap-sbox{min-width:0}
+.ap-mb,.ap-grid{grid-template-columns:minmax(0,1fr)}
+.ap-grid.ap-2{grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr))}
+.ap-grid.ap-3{grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr))}
+.ap-history{max-height:340px;overflow:auto}
+.ap-history summary{cursor:pointer;font-weight:700;padding:8px 0}
+.ap-history .ap-sess{display:flex;gap:16px;overflow-wrap:anywhere;text-transform:capitalize}
+.ap-history time{font-variant-numeric:tabular-nums;color:var(--mute)}
+.ap-mh .ap-user,.ap-fb{overflow-wrap:anywhere}
+.ap-mh .ap-x{flex-shrink:0}
 @media(max-width:1280px){.c3{grid-column:span 6}.c4{grid-column:span 6}.c5,.c7,.c8{grid-column:span 12}}
 @media(max-width:900px){
  .ap{flex-direction:column}
  .ap-railwrap{flex:0 0 auto}
  .ap-rail{position:relative;left:auto;top:auto;bottom:auto;width:auto;margin:10px;height:60px;border-radius:30px;flex-direction:row;padding:8px;gap:4px;overflow-x:auto}
- .ap-rail:hover{width:auto}.ap-logo,.ap-rail-foot{display:none}.ap-ni{width:auto;margin:0;flex:0 0 auto}.ap-ni span{opacity:1;transform:none}.ap-ni .tg{display:none}
+ .ap-rail:hover{width:auto}.ap-logo{display:none}.ap-rail-foot{margin:0}.ap-ni{width:auto;margin:0;flex:0 0 auto}.ap-ni span{opacity:1;transform:none}.ap-ni .tg{display:none}
+ .ap-main{min-height:0}.ap-sbox{margin-left:0}.ap-rail{overflow-y:hidden}
  .ap-bar{padding:10px 16px}.ap-crumb,.ap-bar .ap-chip{display:none}.ap-page{padding:6px 16px 80px}
  .ap-hd h1{font-size:34px}.ap-login-grid{grid-template-columns:1fr}.ap-hero{display:none}.ap-2{grid-template-columns:1fr}
  .c3,.c4,.c5,.c6,.c7,.c8{grid-column:span 12}
  .ap-bar-row{grid-template-columns:90px 1fr 44px}.ap-lane,.ap-axis{grid-template-columns:96px 1fr}.ap-strip{grid-template-columns:60px repeat(24,minmax(0,1fr)) 38px}
+}
+@media(max-width:600px){
+ .ap-login{padding:16px}.ap-login-card{padding:26px}.ap-login-grid{min-width:0;grid-template-columns:minmax(0,1fr)}
+ .ap-panel{padding:16px;border-radius:24px}.ap-hstats{gap:14px}.ap-mb,.ap-mh{padding:16px}
+ .ap-ov{padding:8px;grid-template-columns:minmax(0,1fr)}.ap-modal{max-height:92dvh}
+ .ap-mh .ap-user{flex-wrap:wrap}.ap-mh .ap-user>div{min-width:0}
+ .ap-toolbar .ap-seg{border-radius:20px}.ap-seg{max-width:100%;overflow-x:auto}
+ .ap-hd h1{font-size:31px}.ap-btn{padding:0 13px}
 }
 @media(prefers-reduced-motion:reduce){.ap *,.ap *::before{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 `;
@@ -1015,7 +1033,7 @@ function HeroChart({ A }) {
           {evs.map((v, j) => {
             const prevV = j > 0 ? evs[j - 1] : A.evPerDay[s - 1] != null ? A.evPerDay[s - 1] : v;
             const up = v >= prevV;
-            return <rect key={j} className="ap-bar" style={{ animationDelay: `${j * 25}ms` }} x={x(j) - bw / 2} y={yE(v)} width={bw} height={Math.max(3, T + ih - yE(v))} rx={bw / 2} fill={up ? '#7BD84F' : '#F5A524'} opacity={j === R - 1 ? 0.5 : 0.9} />;
+            return <rect key={j} className="ap-chart-bar" style={{ animationDelay: `${j * 25}ms` }} x={x(j) - bw / 2} y={yE(v)} width={bw} height={Math.max(3, T + ih - yE(v))} rx={bw / 2} fill={up ? '#7BD84F' : '#F5A524'} opacity={j === R - 1 ? 0.5 : 0.9} />;
           })}
           <path d={area} fill="url(#hc-area)" style={{ animation: 'ap-fade 1.2s ease both' }} />
           <path d={band} fill="#8B7CF6" opacity=".12" />
@@ -1120,7 +1138,7 @@ function HourBars({ values, h = 84 }) {
   return (
     <div>
       <svg viewBox={`0 0 240 ${h}`} style={{ width: '100%', height: h, display: 'block' }} preserveAspectRatio="none">
-        {values.map((v, i) => <rect key={i} className="ap-bar" style={{ animationDelay: `${i * 20}ms` }} x={i * 10 + 1.5} width="7" y={h - 2 - (v / mx) * (h - 6)} height={Math.max(2, (v / mx) * (h - 6))} rx="3.5" fill={heatColor(v / mx)} opacity={v ? 1 : 0.35}><title>{`${fmtHour(i)}: ${v}`}</title></rect>)}
+        {values.map((v, i) => <rect key={i} className="ap-chart-bar" style={{ animationDelay: `${i * 20}ms` }} x={i * 10 + 1.5} width="7" y={h - 2 - (v / mx) * (h - 6)} height={Math.max(2, (v / mx) * (h - 6))} rx="3.5" fill={heatColor(v / mx)} opacity={v ? 1 : 0.35}><title>{`${fmtHour(i)}: ${v}`}</title></rect>)}
       </svg>
       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: 'var(--faint)' }}><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>11 PM</span></div>
     </div>
@@ -1155,6 +1173,8 @@ const TABS = [
   { id: 'timeline', label: 'Timeline', icon: GitBranch },
   { id: 'users', label: 'Users', icon: Users },
   { id: 'feedback', label: 'Feedback', icon: MessageSquare },
+  { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+  { id: 'network', label: 'Network Probe', icon: Network },
   { id: 'watcher', label: 'Assignment Watcher', icon: Radio }
 ];
 const TAB_META = {
@@ -1163,96 +1183,138 @@ const TAB_META = {
   timeline: ['Activity Timeline', 'Day-by-hour intensity, sessions and the raw event stream'],
   users: ['Users', 'Segments, churn risk and individual behaviour'],
   feedback: ['Feedback', 'Sentiment and recurring themes'],
+  analytics: ['Analytics', 'API traffic, active users and feature usage'],
+  network: ['Network Probe', 'Live API, database and attendance relay selection'],
   watcher: ['Assignment Watcher', 'McGraw Hill scraper and email alerts']
 };
+
+function Analytics({ data }) {
+  const { traffic = [], dau = [], features = [], interactions = [] } = data.analytics || {};
+  const [title, subtitle] = TAB_META.analytics;
+  const totals = [
+    ['API requests · 7d', sum(traffic.map(day => day.hits))],
+    ['OLT linked', data.users.filter(user => user.oltUsername).length],
+    ['Feedback', data.feedbacks?.length || 0]
+  ];
+  return (
+    <>
+      <div className="ap-hd">
+        <div><h1>{title}</h1><p>{subtitle}</p></div>
+        <div className="ap-hstats">
+          {totals.map(([label, value]) => (
+            <div className="ap-hstat" key={label}>
+              <div className="lb">{label}</div>
+              <div className="v"><CountUp value={value} /></div>
+            </div>
+          ))}
+        </div>
+      </div>
+      <div className="ap-grid ap-2">
+        <Panel title="API requests" icon={Activity} sub="Last seven days grouped by UTC date">
+          <BarList rows={traffic.map(day => ({ label: fmtDayLong(day.date), v: day.hits }))} />
+        </Panel>
+        <Panel title="Daily active users" icon={Users} sub="Unique users by UTC date">
+          <BarList rows={dau.map(day => ({ label: fmtDayLong(day.date), v: day.count }))} />
+        </Panel>
+        <Panel title="Feature usage" icon={Layers} sub="Recorded tab clicks">
+          <BarList rows={features.map(item => ({ label: prettyName(item._id), v: item.clicks }))} />
+        </Panel>
+        <Panel title="User interactions" icon={Zap} sub="Most frequent button clicks">
+          <BarList rows={interactions.map(item => ({ label: prettyName(item._id), v: item.count }))} />
+        </Panel>
+      </div>
+    </>
+  );
+}
+
+// The global stream may be truncated. Fetch the user's own history separately.
+function UserHistory({ email, password }) {
+  const [details, setDetails] = useState(null);
+  const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    axios.post(API_BASE_URL + '/api/admin/user-details', { email, password }, {
+      signal: controller.signal, timeout: 20000
+    }).then(({ data }) => {
+      if (!data?.user) throw new Error('Missing profile');
+      if (!controller.signal.aborted) setDetails({ ...data, today: dayKeyOfMs(Date.now()) });
+    }).catch(err => {
+      if (!controller.signal.aborted) setError(err.response?.data?.error || 'Could not load activity history.');
+    });
+    return () => controller.abort();
+  }, [email, password, attempt]);
+
+  if (error) return (
+    <div className="ap-alert err" role="alert">{error}
+      <button className="ap-btn" onClick={() => { setError(''); setAttempt(n => n + 1); }}>Try again</button>
+    </div>
+  );
+  if (!details) return <div className="ap-chip" role="status"><Loader2 className="ap-spin" size={16} />Loading history…</div>;
+
+  const counts = new Map(details.activityRaw?.map(day => [day._id, day.count]));
+  const week = Array.from({ length: 7 }, (_, i) => {
+    const key = dayKeyOfMs(dayStartSec(details.today) * 1000 - (6 - i) * DAY_MS);
+    return { label: fmtDayLong(key), v: counts.get(key) || 0 };
+  });
+  const groups = new Map();
+  for (const event of details.recentEventsRaw || []) {
+    const key = dayKeyOfMs(Date.parse(event.timestamp));
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(event);
+  }
+  return (
+    <div className="ap-grid ap-2">
+      <Panel title="7-day activity" icon={Activity} sub="Daily events in India time">
+        <BarList rows={week} />
+      </Panel>
+      <Panel title="Activity history" icon={Clock} sub="Latest 150 events, grouped by day in IST">
+        <div className="ap-history">
+          {!groups.size && <Empty title="No recorded events" />}
+          {[...groups].map(([date, events], index) => (
+            <details key={date} open={index === 0}>
+              <summary>{fmtDayLong(date)} · {events.length}</summary>
+              {events.map(event => (
+                <div className="ap-sess" key={event._id}>
+                  <time dateTime={event.timestamp}>{fmtClock(Date.parse(event.timestamp) / 1000)}</time>
+                  {prettyName(event.eventName)}
+                </div>
+              ))}
+            </details>
+          ))}
+        </div>
+      </Panel>
+    </div>
+  );
+}
 
 function AdminPortal() {
   const [password, setPassword] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
-  const [data, setData] = useState(null);
-  const [insights, setInsights] = useState(null);
-  const [insightsError, setInsightsError] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [loadedAt, setLoadedAt] = useState(null);
-  const [tab, setTab] = useState('overview');
-  const [intelTab, setIntelTab] = useState('insights');
-  const [query, setQuery] = useState('');
-  const [segFilter, setSegFilter] = useState('All');
-  const [sortBy, setSortBy] = useState('recent');
-  const [selectedUser, setSelectedUser] = useState(null);
-  const [selectedDay, setSelectedDay] = useState(null);
-  const [evFilter, setEvFilter] = useState('all');
-  const [qaIdx, setQaIdx] = useState(0);
-  const [watcher, setWatcher] = useState(null);
-  const [watcherBusy, setWatcherBusy] = useState('');
-  const [watcherMsg, setWatcherMsg] = useState('');
-  const mainRef = useRef(null);
-
-  const fetchAll = useCallback(async (pw) => {
-    const [d, i] = await Promise.allSettled([
-      axios.post(`${API_BASE_URL}/api/admin/data`, { password: pw }),
-      axios.post(`${API_BASE_URL}/api/admin/insights`, { password: pw, days: 30 })
-    ]);
-    if (d.status === 'rejected') throw d.reason;
-    setData(d.value.data);
-    if (i.status === 'fulfilled') { setInsights(i.value.data); setInsightsError(''); }
-    else {
-      setInsights(null);
-      const st = i.reason && i.reason.response && i.reason.response.status;
-      setInsightsError(st === 404 ? 'The /api/admin/insights endpoint was not found. Deploy the updated server.js to enable the Pattern Engine.' : (i.reason && i.reason.response && i.reason.response.data && i.reason.response.data.error) || 'Could not load behaviour data for the Pattern Engine.');
-    }
-    setLoadedAt(new Date());
-  }, []);
 
   const handleLogin = async (e) => {
     e.preventDefault();
-    setLoading(true); setError('');
+    if (!password || loading) return;
+    setLoading(true);
+    setError('');
     try {
-      await fetchAll(password);
-      setAdminPassword(password); setPassword('');
+      const result = await axios.post(API_BASE_URL + '/api/admin/session', { password }, { timeout: 12000 });
+      if (result.data?.success !== true) throw new Error('Invalid session response');
+      setAdminPassword(password);
+      setPassword('');
     } catch (err) {
-      setError(err.response?.status === 429 ? (err.response?.data?.error || 'Too many attempts. Try again later.') : 'Invalid password or access denied.');
-    } finally { setLoading(false); }
-  };
-
-  const refresh = async () => {
-    setRefreshing(true);
-    try { await fetchAll(adminPassword); setError(''); } catch (err) { setError(err.response?.data?.error || 'Refresh failed.'); } finally { setRefreshing(false); }
-  };
-
-  const logout = () => { setData(null); setInsights(null); setAdminPassword(''); setSelectedUser(null); setTab('overview'); };
-
-  const A = useMemo(() => {
-    if (!data) return null;
-    return analyze(insights || { days: 30, events: [], names: [], users: [] }, data.users || [], data.feedbacks || []);
-  }, [data, insights]);
-
-  const nameOf = useCallback((email) => (A && A.userInfo.get(email) && A.userInfo.get(email).name) || email, [A]);
-
-  const loadWatcher = useCallback(async () => {
-    try {
-      const res = await axios.post(`${API_BASE_URL}/api/admin/mhe-watch/status`, { password: adminPassword });
-      setWatcher(res.data);
-    } catch (err) { setWatcherMsg(err.response?.data?.error || 'Could not load watcher status.'); }
-  }, [adminPassword]);
-
-  useEffect(() => { if (tab === 'watcher' && adminPassword) loadWatcher(); }, [tab, adminPassword, loadWatcher]);
-  useEffect(() => { if (mainRef.current) mainRef.current.scrollTo({ top: 0 }); }, [tab, intelTab]);
-  useEffect(() => { if (A && selectedDay == null) setSelectedDay(A.dayKeys[A.N - 1]); }, [A, selectedDay]);
-
-  const watcherAction = async (kind) => {
-    setWatcherBusy(kind); setWatcherMsg('');
-    try {
-      const res = await axios.post(`${API_BASE_URL}/api/admin/mhe-watch/${kind}`, { password: adminPassword });
-      setWatcherMsg(kind === 'test-mail' ? `Test email sent via ${res.data.provider}.` : res.data.message || 'Started.');
-      if (kind === 'run') setTimeout(loadWatcher, 4000);
-    } catch (err) { setWatcherMsg(err.response?.data?.error || 'Request failed.'); } finally { setWatcherBusy(''); }
+      const status = err.response?.status;
+      setError(status === 401 ? 'Invalid password or access denied.' :
+        status === 429 ? 'Too many attempts. Please try again later.' : 'Cannot reach the admin service. Please try again.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   /* -------------------------------- LOGIN -------------------------------- */
-  if (!data) {
+  if (!adminPassword) {
     return (
       <div className="ap">
         <style>{css}</style>
@@ -1274,7 +1336,7 @@ function AdminPortal() {
               <h2>Admin access</h2>
               <p style={{ color: 'var(--mute)', margin: '0 0 24px' }}>Enter the administrator password to continue.</p>
               <form onSubmit={handleLogin}>
-                <input type="password" className="ap-input" placeholder="••••••••" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus style={{ marginBottom: 14 }} />
+                <input type="password" autoComplete="current-password" aria-label="Administrator password" className="ap-input" placeholder="••••••••" value={password} onChange={(e) => setPassword(e.target.value)} autoFocus style={{ marginBottom: 14 }} />
                 <button type="submit" className="ap-btn dark block" disabled={loading || !password}>
                   {loading ? <><Loader2 size={18} className="ap-spin" />Authenticating…</> : <><Lock size={18} />Unlock dashboard</>}
                 </button>
@@ -1287,10 +1349,117 @@ function AdminPortal() {
     );
   }
 
-  const K = A.kpi;
+  return <Dashboard adminPassword={adminPassword} logout={() => setAdminPassword('')} />;
+}
+
+function Dashboard({ adminPassword, logout }) {
+  const [data, setData] = useState(null);
+  const [insights, setInsights] = useState(null);
+  const [insightsError, setInsightsError] = useState('');
+  const [error, setError] = useState('');
+  const [refreshing, setRefreshing] = useState(true);
+  const [revision, setRevision] = useState(0);
+  const [loadedAt, setLoadedAt] = useState(null);
+  const [tab, setTab] = useState('overview');
+  const [intelTab, setIntelTab] = useState('insights');
+  const [query, setQuery] = useState('');
+  const [userLimit, setUserLimit] = useState(300);
+  const [segFilter, setSegFilter] = useState('All');
+  const [sortBy, setSortBy] = useState('recent');
+  const [selectedUser, setSelectedUser] = useState(null);
+  const [pickedDay, setSelectedDay] = useState(null);
+  const [onlineOnly, setOnlineOnly] = useState(false);
+  const [evFilter, setEvFilter] = useState('all');
+  const [qaIdx, setQaIdx] = useState(0);
+  const [watcher, setWatcher] = useState(null);
+  const [watcherBusy, setWatcherBusy] = useState('');
+  const [watcherMsg, setWatcherMsg] = useState('');
+  const [watcherError, setWatcherError] = useState('');
+  const mainRef = useRef(null);
+
+  // Loading analytics never blocks the live probe or the watcher.
+  useEffect(() => {
+    const controller = new AbortController();
+    const config = { signal: controller.signal, timeout: 30000 };
+    const body = { password: adminPassword };
+    async function load() {
+      const [dashboard, stream] = await Promise.allSettled([
+        axios.post(API_BASE_URL + '/api/admin/data', body, config),
+        axios.post(API_BASE_URL + '/api/admin/insights', { ...body, days: 30 }, config)
+      ]);
+      if (controller.signal.aborted) return;
+      if (dashboard.status === 'fulfilled' && Array.isArray(dashboard.value.data?.users)) {
+        setData(dashboard.value.data);
+        setError('');
+        setLoadedAt(new Date());
+      } else {
+        setError(dashboard.reason?.response?.data?.error || 'Dashboard data unavailable. Use Refresh to try again.');
+      }
+      if (stream.status === 'fulfilled' && Array.isArray(stream.value.data?.events)) {
+        setInsights(stream.value.data);
+        setInsightsError('');
+      } else {
+        setInsightsError(stream.reason?.response?.data?.error || 'Cannot update behaviour data. Use Refresh to try again.');
+      }
+      setRefreshing(false);
+    }
+    load();
+    return () => controller.abort();
+  }, [adminPassword, revision]);
+
+  const refresh = () => {
+    setRefreshing(true);
+    setRevision(n => n + 1);
+  };
+
+  const A = useMemo(() => {
+    if (!data) return null;
+    return analyze(insights || { days: 30, events: [], names: [], users: [] }, data.users || [], data.feedbacks || []);
+  }, [data, insights]);
+
+  const nameOf = useCallback((email) => (A && A.userInfo.get(email) && A.userInfo.get(email).name) || email, [A]);
+
+  const [watcherRevision, setWatcherRevision] = useState(0);
+  const loadWatcher = () => setWatcherRevision(n => n + 1);
+  useEffect(() => {
+    if (tab !== 'watcher') return;
+    const controller = new AbortController();
+    axios.post(API_BASE_URL + '/api/admin/mhe-watch/status', { password: adminPassword }, {
+      signal: controller.signal, timeout: 15000
+    }).then(res => {
+      if (!res.data?.status) throw new Error('Missing watcher status');
+      if (!controller.signal.aborted) {
+        setWatcher(res.data);
+        setWatcherError('');
+      }
+    }).catch(err => {
+      if (!controller.signal.aborted) setWatcherError(err.response?.data?.error || 'Could not load watcher status.');
+    });
+    return () => controller.abort();
+  }, [tab, adminPassword, watcherRevision]);
+
+  useEffect(() => { mainRef.current?.scrollTo({ top: 0 }); }, [tab, intelTab]);
+  const watcherTimer = useRef(null);
+  useEffect(() => () => clearTimeout(watcherTimer.current), []);
+
+  const watcherAction = async (kind) => {
+    if (watcherBusy) return;
+    setWatcherBusy(kind); setWatcherMsg('');
+    try {
+      const res = await axios.post(API_BASE_URL + '/api/admin/mhe-watch/' + kind, { password: adminPassword });
+      setWatcherMsg(kind === 'test-mail' ? 'Test email sent via ' + res.data.provider + '.' : res.data.message || 'Started.');
+      if (kind === 'run') {
+        clearTimeout(watcherTimer.current);
+        watcherTimer.current = setTimeout(loadWatcher, 4000);
+      }
+    } catch (err) { setWatcherMsg(err.response?.data?.error || 'Request failed.'); } finally { setWatcherBusy(''); }
+  };
+
+  const K = A?.kpi;
   const [title, subtitle] = TAB_META[tab];
-  const noEvents = !A.hasData;
-  const oltCount = data.users.filter((u) => u.oltUsername).length;
+  const noEvents = !A?.hasData;
+  const selectedDay = A?.dayKeys.includes(pickedDay) ? pickedDay : A?.dayKeys.at(-1);
+  const independent = tab === 'network' || tab === 'watcher';
 
   /* ---------------------------- reusable fragments ---------------------------- */
   const NoData = ({ className = '' }) => <Panel className={className} title="Waiting for behaviour data" icon={AlertCircle}><Empty title="No events to analyse" text={insightsError || 'Once users interact with the app, patterns will appear here.'} /></Panel>;
@@ -1438,13 +1607,15 @@ function AdminPortal() {
               </div>
               <div className="c4" style={{ display: 'grid', gap: 20, alignContent: 'start' }}>
                 <Panel title="7-day forecast" icon={TrendingUp} sub={`Trend ${A.trend.dir === 'up' ? '▲ rising' : A.trend.dir === 'down' ? '▼ falling' : '▬ flat'} · R² ${A.trend.r2.toFixed(2)}`}>
-                  <table className="ap-table">
-                    <thead><tr><th>Day</th><th>Users</th><th>80% band</th></tr></thead>
-                    <tbody>
-                      <tr><td>Today (so far {A.dau[A.todayI]})</td><td><b>~{Math.round(A.forecast.expectedToday)}</b></td><td>expected</td></tr>
-                      {A.forecast.points.map((p) => <tr key={p.key}><td>{fmtDayLong(p.key)}</td><td><b>{Math.round(p.v)}</b></td><td style={{ color: 'var(--mute)' }}>{Math.round(p.lo)}–{Math.round(p.hi)}</td></tr>)}
-                    </tbody>
-                  </table>
+                  <div style={{ overflowX: 'auto' }}>
+                    <table className="ap-table">
+                      <thead><tr><th>Day</th><th>Users</th><th>80% band</th></tr></thead>
+                      <tbody>
+                        <tr><td>Today (so far {A.dau[A.todayI]})</td><td><b>~{Math.round(A.forecast.expectedToday)}</b></td><td>expected</td></tr>
+                        {A.forecast.points.map((p) => <tr key={p.key}><td>{fmtDayLong(p.key)}</td><td><b>{Math.round(p.v)}</b></td><td style={{ color: 'var(--mute)' }}>{Math.round(p.lo)}–{Math.round(p.hi)}</td></tr>)}
+                      </tbody>
+                    </table>
+                  </div>
                 </Panel>
                 <Panel title="Anomalies" icon={ShieldAlert} sub="Robust z-score on weekday-adjusted volume">
                   {A.anomalies.length ? A.anomalies.slice(0, 6).map((a) => (
@@ -1510,20 +1681,24 @@ function AdminPortal() {
               <div className="ap-grid ap-2">
                 <Panel title="Churn watchlist" icon={ShieldAlert} sub="Users overdue relative to their own visit rhythm (needs 3+ active days)">
                   {A.atRisk.length ? (
-                    <table className="ap-table"><thead><tr><th>User</th><th>Quiet</th><th>Usual gap</th><th>Risk</th></tr></thead>
-                      <tbody>{A.atRisk.slice(0, 8).map((u) => (
-                        <tr key={u.email} className="row" onClick={() => setSelectedUser(u.email)}>
-                          <td><b>{nameOf(u.email)}</b></td><td>{u.recency}d</td><td>{u.avgGap ? `${u.avgGap.toFixed(1)}d` : '—'}</td>
-                          <td><span className="ap-meter"><i style={{ width: `${u.risk}%`, background: u.risk > 75 ? '#F2542D' : '#F5A524' }} /></span> {Math.round(u.risk)}%</td>
-                        </tr>))}</tbody></table>
+                    <div style={{ overflowX: 'auto' }}>
+                      <table className="ap-table"><thead><tr><th>User</th><th>Quiet</th><th>Usual gap</th><th>Risk</th></tr></thead>
+                        <tbody>{A.atRisk.slice(0, 8).map((u) => (
+                          <tr key={u.email} className="row" onClick={() => setSelectedUser(u.email)}>
+                            <td><b>{nameOf(u.email)}</b></td><td>{u.recency}d</td><td>{u.avgGap ? `${u.avgGap.toFixed(1)}d` : '—'}</td>
+                            <td><span className="ap-meter"><i style={{ width: `${u.risk}%`, background: u.risk > 75 ? '#F2542D' : '#F5A524' }} /></span> {Math.round(u.risk)}%</td>
+                          </tr>))}</tbody></table>
+                    </div>
                   ) : <Empty title="No one overdue" text="Everyone with an established pattern is on schedule." />}
                 </Panel>
                 <Panel title="Power users" icon={Flame} sub="Highest event volume in the window">
-                  <table className="ap-table"><thead><tr><th>User</th><th>Events</th><th>Active days</th><th>Segment</th></tr></thead>
-                    <tbody>{A.powerUsers.map((u) => (
-                      <tr key={u.email} className="row" onClick={() => setSelectedUser(u.email)}>
-                        <td><b>{nameOf(u.email)}</b></td><td>{fmtNum(u.events)}</td><td>{u.activeDays}</td><td><Seg name={u.segment} /></td>
-                      </tr>))}</tbody></table>
+                  <div style={{ overflowX: 'auto' }}>
+                    <table className="ap-table"><thead><tr><th>User</th><th>Events</th><th>Active days</th><th>Segment</th></tr></thead>
+                      <tbody>{A.powerUsers.map((u) => (
+                        <tr key={u.email} className="row" onClick={() => setSelectedUser(u.email)}>
+                          <td><b>{nameOf(u.email)}</b></td><td>{fmtNum(u.events)}</td><td>{u.activeDays}</td><td><Seg name={u.segment} /></td>
+                        </tr>))}</tbody></table>
+                  </div>
                 </Panel>
               </div>
             </div>
@@ -1549,8 +1724,10 @@ function AdminPortal() {
                 </Panel>
                 <Panel title="Feature affinity" icon={Layers} sub="Pairs used together more than chance (lift)">
                   {A.affinity.length ? (
-                    <table className="ap-table"><thead><tr><th>Pair</th><th>Lift</th><th>Sessions</th></tr></thead>
-                      <tbody>{A.affinity.map((p) => <tr key={`${p.a}${p.b}`}><td style={{ textTransform: 'capitalize' }}><b>{p.a}</b> + <b>{p.b}</b></td><td>{p.lift.toFixed(1)}×</td><td>{p.count}</td></tr>)}</tbody></table>
+                    <div style={{ overflowX: 'auto' }}>
+                      <table className="ap-table"><thead><tr><th>Pair</th><th>Lift</th><th>Sessions</th></tr></thead>
+                        <tbody>{A.affinity.map((p) => <tr key={`${p.a}${p.b}`}><td style={{ textTransform: 'capitalize' }}><b>{p.a}</b> + <b>{p.b}</b></td><td>{p.lift.toFixed(1)}×</td><td>{p.count}</td></tr>)}</tbody></table>
+                    </div>
                   ) : <Empty title="No strong pairs yet" text="Needs a few more multi-feature sessions." />}
                 </Panel>
                 <Panel title="Where sessions begin" icon={Play}>
@@ -1578,8 +1755,10 @@ function AdminPortal() {
               </Panel>
               <div className="ap-grid ap-2">
                 <Panel title="Sections" icon={Layers} sub="Active in the last 7 days / total users">
-                  <table className="ap-table"><thead><tr><th>Section</th><th>Users</th><th>Active 7d</th><th>Events/user</th><th>OLT</th></tr></thead>
-                    <tbody>{A.sections.map((s) => <tr key={s.section}><td><b>{s.section}</b></td><td>{s.users}</td><td>{s.active7}</td><td>{s.users ? (s.events / s.users).toFixed(1) : 0}</td><td>{s.olt}</td></tr>)}</tbody></table>
+                  <div style={{ overflowX: 'auto' }}>
+                    <table className="ap-table"><thead><tr><th>Section</th><th>Users</th><th>Active 7d</th><th>Events/user</th><th>OLT</th></tr></thead>
+                      <tbody>{A.sections.map((s) => <tr key={s.section}><td><b>{s.section}</b></td><td>{s.users}</td><td>{s.active7}</td><td>{s.users ? (s.events / s.users).toFixed(1) : 0}</td><td>{s.olt}</td></tr>)}</tbody></table>
+                  </div>
                 </Panel>
                 <Panel title="OLT effect" icon={Target} sub="Do users who linked OLT use the app more?">
                   {A.oltEffect ? (
@@ -1622,7 +1801,7 @@ function AdminPortal() {
               {keys.map((k) => {
                 const di = A.dayKeys.indexOf(k);
                 return (
-                  <div key={k} className={`ap-strip ${selectedDay === k ? 'on' : ''}`} onClick={() => setSelectedDay(k)}>
+                  <div key={k} className={`ap-strip ${selectedDay === k ? 'on' : ''}`} onClick={() => { setSelectedDay(k); setEvFilter('all'); }}>
                     <span className="d">{fmtDayLong(k)}</span>
                     {A.dayHour[di].map((v, h) => <span key={h} className="c" title={`${fmtDayLong(k)} ${fmtHour(h)}: ${v} events`} style={{ background: v ? heatColor(v / mx) : EMPTY_CELL }} />)}
                     <span className="t">{fmtNum(A.evPerDay[di])}</span>
@@ -1677,12 +1856,17 @@ function AdminPortal() {
     const q = query.toLowerCase();
     const rows = data.users.map((u) => ({ db: u, us: A.userMap.get(u.email), seg: A.segOf.get(u.email) || 'Dormant' }))
       .filter((r) => ((r.db.name || '').toLowerCase().includes(q) || (r.db.email || '').toLowerCase().includes(q)) && (segFilter === 'All' || r.seg === segFilter))
+      .filter(({ db }) => !onlineOnly || timeAgo(db.lastActive) === 'Just now')
       .sort((a, b) => sortBy === 'events' ? (b.us ? b.us.events : 0) - (a.us ? a.us.events : 0) : sortBy === 'risk' ? (b.us && b.us.riskConfident ? b.us.risk : -1) - (a.us && a.us.riskConfident ? a.us.risk : -1) : new Date(b.db.lastActive || 0) - new Date(a.db.lastActive || 0));
     return (
       <>
         <div className="ap-hd"><div><h1>{title}</h1><p>{subtitle}</p></div></div>
         <div className="ap-toolbar">
           <div className="ap-search"><Search size={16} /><input className="ap-input" placeholder="Search name or email" value={query} onChange={(e) => setQuery(e.target.value)} /></div>
+          <button className={onlineOnly ? 'ap-btn dark' : 'ap-btn'} aria-pressed={onlineOnly}
+            onClick={() => setOnlineOnly(value => !value)} title="Active in the last minute">
+            <Radio size={14} />Online now
+          </button>
           <select className="ap-input" value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
             <option value="recent">Sort: last active</option><option value="events">Sort: events</option><option value="risk">Sort: churn risk</option>
           </select>
@@ -1693,7 +1877,7 @@ function AdminPortal() {
             <table className="ap-table">
               <thead><tr><th>User</th><th>Segment</th><th>Sec</th><th>Events</th><th>Active days</th><th>30-day activity</th><th>Churn risk</th><th>Last active</th></tr></thead>
               <tbody>
-                {rows.slice(0, 300).map(({ db, us, seg }) => (
+                {rows.slice(0, userLimit).map(({ db, us, seg }) => (
                   <tr key={db._id || db.email} className="row" onClick={() => setSelectedUser(db.email)}>
                     <td><div className="ap-user">
                       {db.picture ? <img className="ap-avatar" src={db.picture} alt="" referrerPolicy="no-referrer" /> : <span className="ap-avatar">{initials(db.name)}</span>}
@@ -1710,7 +1894,9 @@ function AdminPortal() {
               </tbody>
             </table>
           </div>
-          {rows.length > 300 && <div className="ap-note">Showing the first 300 matches.</div>}
+          {rows.length > userLimit && (
+            <button className="ap-btn" onClick={() => setUserLimit(n => n + 300)}>Show more users ({rows.length - userLimit} remaining)</button>
+          )}
         </Panel>
       </>
     );
@@ -1756,18 +1942,19 @@ function AdminPortal() {
       <div className="ap-grid">
         <Panel title="Watcher status" icon={Radio} sub="Scheduled McGraw Hill scrape with email alerts for changes and passed due dates"
           right={<div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button className="ap-btn" onClick={loadWatcher}><RefreshCw size={14} />Reload</button>
+            <button className="ap-btn" onClick={() => { setWatcherMsg(''); loadWatcher(); }}><RefreshCw size={14} />Reload</button>
             <button className="ap-btn" disabled={!!watcherBusy} onClick={() => watcherAction('test-mail')}>{watcherBusy === 'test-mail' ? <Loader2 size={14} className="ap-spin" /> : <Send size={14} />}Test email</button>
-            <button className="ap-btn dark" disabled={!!watcherBusy} onClick={() => watcherAction('run')}>{watcherBusy === 'run' ? <Loader2 size={14} className="ap-spin" /> : <Play size={14} />}Run check now</button>
+            <button className="ap-btn dark" disabled={!!watcherBusy || watcher?.scrapeBusy} onClick={() => watcherAction('run')}>{watcherBusy === 'run' ? <Loader2 size={14} className="ap-spin" /> : <Play size={14} />}Run check now</button>
           </div>}>
+          {watcherError && <div className="ap-alert err" role="alert"><AlertCircle size={16} />{watcherError}</div>}
           {watcherMsg && <div className="ap-alert warn"><AlertCircle size={16} />{watcherMsg}</div>}
           {watcher ? (
             <div className="ap-grid ap-3">
-              {[['Enabled', watcher.enabled ? 'Yes' : 'No'], ['Mail provider', watcher.mailProvider], ['Interval', `${watcher.intervalMinutes || '—'} min`], ['Runs', watcher.status.runs], ['Last outcome', watcher.status.lastOutcome], ['Consecutive failures', watcher.consecutiveFailures], ['Last run', watcher.status.lastRunAt ? timeAgo(watcher.status.lastRunAt) : 'never'], ['Next run', watcher.status.nextRunAt ? new Date(watcher.status.nextRunAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : '—'], ['Recipients', (watcher.recipients || []).length]].map(([k, v]) => (
-                <div key={k} className="ap-card"><div style={{ fontSize: 11, color: 'var(--mute)', textTransform: 'uppercase', letterSpacing: '.7px', fontWeight: 700 }}>{k}</div><div className="num" style={{ fontSize: 20, fontWeight: 800, marginTop: 5 }}>{String(v)}</div></div>
+              {[['Enabled', watcher.enabled ? 'Yes' : 'No'], ['Mail provider', watcher.mailProvider], ['Interval', `${watcher.intervalMinutes || '—'} min`], ['Runs', watcher.status.runs], ['Last outcome', watcher.status.lastOutcome], ['Consecutive failures', watcher.consecutiveFailures], ['Last run', watcher.status.lastRunAt ? timeAgo(watcher.status.lastRunAt) : 'never'], ['Next run', watcher.status.nextRunAt ? new Date(watcher.status.nextRunAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }) : '—'], ['Recipients', (watcher.recipients || []).length]].map(([k, v]) => (
+                <div key={k} className="ap-card"><div style={{ fontSize: 11, color: 'var(--mute)', textTransform: 'uppercase', letterSpacing: '.7px', fontWeight: 700 }}>{k}</div><div className="num" style={{ fontSize: 20, fontWeight: 800, marginTop: 5 }}>{String(v ?? '—')}</div></div>
               ))}
             </div>
-          ) : <Empty title="Loading…" text="Fetching watcher status." />}
+          ) : !watcherError && <Empty title="Loading…" text="Fetching watcher status." />}
           {watcher && watcher.status.lastError && <div className="ap-alert err"><AlertCircle size={16} />Last error: {watcher.status.lastError}</div>}
         </Panel>
         {watcher && watcher.snapshot && (
@@ -1796,7 +1983,7 @@ function AdminPortal() {
     const stat = (label, value) => <div className="ap-card"><div style={{ fontSize: 11, color: 'var(--mute)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.7px' }}>{label}</div><div className="num" style={{ fontSize: 28, fontWeight: 800, letterSpacing: -1 }}>{value}</div></div>;
     return (
       <div className="ap-ov" onClick={() => setSelectedUser(null)}>
-        <div className="ap-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="ap-modal" role="dialog" aria-modal="true" aria-label="User details" onClick={(e) => e.stopPropagation()}>
           <div className="ap-mh">
             <div className="ap-user" style={{ gap: 16 }}>
               {db.picture ? <img className="ap-avatar" style={{ width: 64, height: 64 }} src={db.picture} alt="" referrerPolicy="no-referrer" /> : <span className="ap-avatar" style={{ width: 64, height: 64, fontSize: 20 }}>{initials(db.name)}</span>}
@@ -1810,7 +1997,7 @@ function AdminPortal() {
                 </div>
               </div>
             </div>
-            <button className="ap-x" onClick={() => setSelectedUser(null)}><X size={18} /></button>
+            <button className="ap-x" aria-label="Close profile" onClick={() => setSelectedUser(null)}><X size={18} /></button>
           </div>
           <div className="ap-mb">
             {!us ? <Empty title="No activity in the last 30 days" text={`Last seen ${timeAgo(db.lastActive)}. Registered ${db.createdAt ? new Date(db.createdAt).toLocaleDateString() : 'unknown'}.`} /> : (
@@ -1843,6 +2030,7 @@ function AdminPortal() {
                 </Panel>
               </>
             )}
+            <UserHistory key={selectedUser} email={selectedUser} password={adminPassword} />
           </div>
         </div>
       </div>
@@ -1859,7 +2047,7 @@ function AdminPortal() {
         <nav className="ap-rail">
           <div className="ap-logo"><div className="mk"><LayoutDashboard size={20} /></div><span>Control Room</span></div>
           {TABS.map((t) => (
-            <button key={t.id} className={`ap-ni ${tab === t.id ? 'on' : ''}`} onClick={() => setTab(t.id)} title={t.label}>
+            <button key={t.id} className={`ap-ni ${tab === t.id ? 'on' : ''}`} onClick={() => setTab(t.id)} title={t.label} aria-label={t.label} aria-current={tab === t.id ? 'page' : undefined}>
               <t.icon size={20} /><span>{t.label}</span>{t.tag && <b className="tg">{t.tag}</b>}
             </button>
           ))}
@@ -1874,22 +2062,28 @@ function AdminPortal() {
           <div className="ap-crumb">Control room / <b>{TABS.find((t) => t.id === tab).label}</b></div>
           <div className="ap-sbox">
             <Search size={16} />
-            <input placeholder="Search users, then press Enter" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') setTab('users'); }} />
+            <input placeholder="Search users" aria-label="Search users, then press Enter" title="Press Enter to see matching users" value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') setTab('users'); }} />
           </div>
-          <div className="r">
+          {!independent && <div className="r">
             <span className="ap-chip"><span className="ap-dot" />Updated {loadedAt ? timeAgo(loadedAt) : '—'}</span>
             <button className="ap-btn dark" onClick={refresh} disabled={refreshing}><RefreshCw size={14} className={refreshing ? 'ap-spin' : ''} />Refresh</button>
-          </div>
+          </div>}
         </div>
         <div className="ap-page" key={`${tab}`}>
-          {insightsError && <div className="ap-alert warn"><AlertCircle size={16} />{insightsError}</div>}
-          {error && <div className="ap-alert err"><AlertCircle size={16} />{error}</div>}
+          {!independent && insightsError && <div className="ap-alert warn"><AlertCircle size={16} />{insightsError}</div>}
+          {!independent && error && <div className="ap-alert err"><AlertCircle size={16} />{error}</div>}
+          {!independent && !data && refreshing && <div className="ap-chip" role="status"><Loader2 size={16} className="ap-spin" />Loading dashboard…</div>}
+          {tab === 'network' && <>
+            <div className="ap-hd"><div><h1>{title}</h1><p>{subtitle}</p></div></div>
+            <NetworkProbe password={adminPassword} />
+          </>}
+          {tab === 'analytics' && data && <Analytics data={data} />}
           {/* called as functions (not <Components/>) so inputs keep focus between renders */}
-          {tab === 'overview' && Overview()}
-          {tab === 'intel' && Intel()}
-          {tab === 'timeline' && Timeline()}
-          {tab === 'users' && UsersTab()}
-          {tab === 'feedback' && FeedbackTab()}
+          {data && tab === 'overview' && Overview()}
+          {data && tab === 'intel' && Intel()}
+          {data && tab === 'timeline' && Timeline()}
+          {data && tab === 'users' && UsersTab()}
+          {data && tab === 'feedback' && FeedbackTab()}
           {tab === 'watcher' && WatcherTab()}
         </div>
       </main>
@@ -1898,5 +2092,7 @@ function AdminPortal() {
   );
 }
 
+// Preserve the template’s named analysis export for standalone checks.
+// eslint-disable-next-line react-refresh/only-export-components
 export { analyze };
 export default AdminPortal;
