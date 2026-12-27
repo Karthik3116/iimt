@@ -1,15 +1,16 @@
-import { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import axios from 'axios';
 import {
   Lock, LayoutDashboard, Activity, Users, MousePointer2,
-  TrendingUp, Globe, CheckCircle2, MessageSquare, LogOut, Loader2, Network,
-  X, Calendar, Clock, Download, Search,
-  BarChart3, LineChart, Settings, Bell, Eye,
-  MapPin, Zap, AlertCircle, ArrowUpRight, ArrowDownRight,
-  MoreVertical, Radio, Mail, Badge, Hexagon
+  TrendingUp, Globe, CheckCircle2, MessageSquare, LogOut, Loader2, Server,
+  X, Calendar, Clock, ArrowRight, UserCircle, Download, Filter, Search,
+  BarChart3, LineChart, PieChart, Settings, Bell, Eye, EyeOff,
+  MapPin, Zap, AlertCircle, ChevronRight, ArrowUpRight, ArrowDownRight,
+  MoreVertical, Star, Radio, Trash2, Mail, Phone, Badge, Hexagon,
+  Menu, Home, Briefcase, AreaChart, TrendingDown
 } from 'lucide-react';
-import { API_BASE_URL } from './config';
-import { NetworkProbe } from './NetworkPath';
+
+const API_BASE_URL = import.meta.env?.VITE_API_BASE_URL || process.env.REACT_APP_API_BASE_URL || 'http://localhost:5000';
 
 const adminStyles = `
   @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=Poppins:wght@600;700;800&display=swap');
@@ -279,9 +280,8 @@ const adminStyles = `
   /* --- DASHBOARD LAYOUT --- */
   .admin-layout {
     display: grid;
-    grid-template-columns: 280px minmax(0, 1fr);
+    grid-template-columns: 280px 1fr;
     height: 100vh;
-    height: 100dvh;
     background: linear-gradient(135deg, var(--bg) 0%, #f1f5f9 100%);
     overflow: hidden;
   }
@@ -1344,23 +1344,12 @@ const adminStyles = `
   }
 
   @media (max-width: 1024px) {
-    .admin-layout { grid-template-columns: 100%; grid-template-rows: auto minmax(0, 1fr); }
-    .admin-sidebar { flex-direction: row; align-items: center; gap: 8px; padding: 1rem; }
-    .admin-brand { display: none; }
-    .admin-sidebar-section { margin-bottom: 0; }
+    .admin-layout { grid-template-columns: 1fr; }
+    .admin-sidebar { flex-direction: row; overflow-x: auto; padding: 1rem; }
+    .admin-brand { margin-bottom: 0; }
     .admin-nav { flex-direction: row; }
-    .admin-nav-item { white-space: nowrap; gap: 6px; padding: 12px 10px; }
     .sidebar-section-label { display: none; }
-    .admin-logout { margin: 0 0 0 auto; width: auto; }
-  }
-
-  @media (max-width: 900px) {
-    .admin-sidebar { padding: 10px; }
-    .admin-sidebar-section.main-nav { flex: 1; }
-    .admin-sidebar .admin-nav { gap: 4px; }
-    .admin-sidebar .admin-nav-item { flex: 1; justify-content: center; flex-direction: column; font-size: .75rem; padding: 9px 4px; }
-    .admin-sidebar .admin-logout { padding: 10px; }
-    .nav-extra { display: none; }
+    .admin-logout { margin-top: 0; width: auto; }
   }
 
   @media (max-width: 768px) {
@@ -1373,17 +1362,6 @@ const adminStyles = `
     .admin-login-container { grid-template-columns: 1fr; }
     .admin-login-welcome { display: none; }
     .admin-modal { max-height: 95vh; }
-  }
-  @media (max-width: 560px) {
-    .admin-sidebar { padding: 8px 6px; gap: 4px; }
-    .admin-sidebar .admin-nav-item { font-size: .68rem; padding: 9px 2px; }
-    .admin-sidebar .admin-logout { padding: 8px 4px; }
-    .admin-sidebar .admin-settings { padding: 8px 4px; }
-    .admin-topbar { padding: 12px 16px; }
-    .topbar-right { gap: 4px; }
-    .topbar-btn { padding: 8px; }
-    .topbar-user { padding: 4px; }
-    .topbar-right span { display: none; }
   }
 `;
 
@@ -1523,8 +1501,6 @@ function AdminPortal() {
   // (the login form clears `password` after a successful login).
   const [adminPassword, setAdminPassword] = useState('');
   const [authData, setAuthData] = useState(null);
-  const [dataError, setDataError] = useState('');
-  const [dataAttempt, setDataAttempt] = useState(0);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [adminTab, setAdminTab] = useState('overview');
@@ -1537,44 +1513,25 @@ function AdminPortal() {
   const [filterActive, setFilterActive] = useState('all');
 
   useEffect(() => {
-    if (!adminPassword) return;
+    if (!authData) return;
     const timer = setInterval(() => setCurrentTime(new Date()), 60000);
     return () => clearInterval(timer);
-  }, [adminPassword]);
-
-  // Analytics can take longer than authentication. Keep Network Probe available independently.
-  useEffect(() => {
-    if (!adminPassword) return;
-    const controller = new AbortController();
-    axios.post(`${API_BASE_URL}/api/admin/data`, { password: adminPassword }, {
-      signal: controller.signal, timeout: 30000
-    }).then(({ data }) => {
-      if (!data || typeof data !== 'object') throw new Error('Unexpected dashboard response');
-      if (!controller.signal.aborted) setAuthData(data);
-    }).catch(err => {
-      if (!controller.signal.aborted) {
-        setDataError(err.response?.data?.error || 'Dashboard data is unavailable. You can still open Network Probe.');
-      }
-    });
-    return () => controller.abort();
-  }, [adminPassword, dataAttempt]);
+  }, [authData]);
 
   const handleLogin = async (e) => {
     e.preventDefault();
     setLoading(true);
     setError('');
     try {
-      const res = await axios.post(`${API_BASE_URL}/api/admin/session`, { password }, { timeout: 12000 });
-      if (res.data?.success !== true) throw new Error('Unexpected login response');
+      const res = await axios.post(`${API_BASE_URL}/api/admin/data`, { password });
+      setAuthData(res.data);
       setAdminPassword(password);
       setPassword('');
     } catch (err) {
       if (err.response?.status === 429) {
         setError(err.response?.data?.error || 'Too many attempts. Please try again later.');
-      } else if (err.response?.status === 401) {
-        setError('Invalid password or access denied. Please try again.');
       } else {
-        setError('Unable to reach the admin service. Please try again.');
+        setError('Invalid password or access denied. Please try again.');
       }
     } finally {
       setLoading(false);
@@ -1583,8 +1540,6 @@ function AdminPortal() {
 
   const handleLogout = () => {
     setAuthData(null);
-    setDataError('');
-    setAdminTab('overview');
     setAdminPassword('');
     setSelectedUserEmail(null);
     setUserDetailsData(null);
@@ -1669,7 +1624,7 @@ function AdminPortal() {
   const dayName = currentTime.toLocaleDateString('en-US', { weekday: 'long' });
   const monthDay = currentTime.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 
-  if (!adminPassword) {
+  if (!authData) {
     return (
       <div className="admin-wrapper admin-login-screen">
         <style>{adminStyles}</style>
@@ -1762,7 +1717,7 @@ function AdminPortal() {
     );
   }
 
-  const { analytics = {}, users = [], feedbacks = [] } = authData || {};
+  const { analytics = {}, users = [], feedbacks = [] } = authData;
   const dau = analytics.dau || [];
   const traffic = analytics.traffic || [];
   const features = analytics.features || [];
@@ -1889,16 +1844,15 @@ function AdminPortal() {
           Dashboard
         </div>
 
-        <div className="admin-sidebar-section main-nav">
+        <div className="admin-sidebar-section">
           <div className="sidebar-section-label">Main</div>
           <div className="admin-nav">
             <button
               className={`admin-nav-item ${adminTab === 'overview' ? 'active' : ''}`}
               onClick={() => setAdminTab('overview')}
-              aria-label="Platform Overview"
             >
               <BarChart3 size={20} />
-              <span><span className="nav-extra">Platform </span>Overview</span>
+              Platform Overview
             </button>
             <button
               className={`admin-nav-item ${adminTab === 'users' ? 'active' : ''}`}
@@ -1914,31 +1868,22 @@ function AdminPortal() {
               <LineChart size={20} />
               Analytics
             </button>
-            <button
-              className={`admin-nav-item ${adminTab === 'network' ? 'active' : ''}`}
-              onClick={() => setAdminTab('network')}
-              aria-label="Network Probe"
-              aria-current={adminTab === 'network' ? 'page' : undefined}
-            >
-              <Network size={20} />
-              <span>Network<span className="nav-extra"> Probe</span></span>
-            </button>
           </div>
         </div>
 
         <div className="admin-sidebar-section">
           <div className="sidebar-section-label">Settings</div>
           <div className="admin-nav">
-            <button className="admin-nav-item admin-settings" aria-label="Configuration">
+            <button className="admin-nav-item">
               <Settings size={20} />
-              <span className="nav-extra">Configuration</span>
+              Configuration
             </button>
           </div>
         </div>
 
-        <button className="admin-logout" aria-label="Logout" onClick={handleLogout}>
+        <button className="admin-logout" onClick={handleLogout}>
           <LogOut size={20} />
-          <span className="nav-extra">Logout</span>
+          Logout
         </button>
       </aside>
 
@@ -1952,7 +1897,6 @@ function AdminPortal() {
                 {adminTab === 'overview' && 'Platform Overview'}
                 {adminTab === 'users' && 'User Management'}
                 {adminTab === 'analytics' && 'Detailed Analytics'}
-                {adminTab === 'network' && 'Network Probe'}
               </h2>
               <p style={{ margin: 0, color: 'var(--text-muted)', fontSize: '0.85rem', fontWeight: 500 }}>
                 {dayName}, {monthDay}
@@ -1971,9 +1915,9 @@ function AdminPortal() {
             )}
           </div>
           <div className="topbar-right">
-            <button className="topbar-btn" aria-label="Notifications">
+            <button className="topbar-btn">
               <Bell size={18} />
-              <span>Notifications</span>
+              Notifications
             </button>
             <div className="topbar-user">
               <div className="topbar-user-avatar">A</div>
@@ -1983,26 +1927,8 @@ function AdminPortal() {
         </div>
 
         {/* CONTENT */}
-        <div className="admin-content" key={adminTab}>
-          {adminTab === 'network' && <NetworkProbe password={adminPassword} />}
-          {adminTab !== 'network' && !authData && (
-            <div className="admin-panel" role="status">
-              {dataError ? (
-                <>
-                  <p className="admin-subtitle">{dataError}</p>
-                  <button className="filter-btn" style={{ marginTop: '1rem' }} onClick={() => {
-                    setDataError('');
-                    setDataAttempt(attempt => attempt + 1);
-                  }}>Try again</button>
-                </>
-              ) : (
-                <h3 className="panel-title">
-                  <Loader2 size={20} color="var(--accent)" className="lucide-spin" /> Loading dashboard…
-                </h3>
-              )}
-            </div>
-          )}
-          {adminTab === 'overview' && authData && (
+        <div className="admin-content">
+          {adminTab === 'overview' && (
             <>
               {/* STATS */}
               <div className="admin-stats-grid">
@@ -2139,7 +2065,7 @@ function AdminPortal() {
             </>
           )}
 
-          {adminTab === 'users' && authData && (
+          {adminTab === 'users' && (
             <>
               <div className="action-bar">
                 <div className="filter-group">
@@ -2244,7 +2170,7 @@ function AdminPortal() {
             </>
           )}
 
-          {adminTab === 'analytics' && authData && (
+          {adminTab === 'analytics' && (
             <>
               <div className="admin-panel">
                 <div className="panel-header">
