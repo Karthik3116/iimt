@@ -137,8 +137,11 @@
 
 /* Day strip */
 .mess-days {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  display: flex;
+  position: relative;
+  overflow-x: auto;
+  min-width: 0;
+  scrollbar-width: thin;
   gap: 8px;
   padding: 8px;
   background: var(--bg-surface);
@@ -147,6 +150,7 @@
 }
 
 .mess-day-btn {
+  flex: 1 0 48px;
   position: relative;
   display: flex;
   flex-direction: column;

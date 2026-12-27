@@ -3,6 +3,33 @@ const assert = require('node:assert/strict');
 const ExcelJS = require('exceljs');
 const { parseMenu, createMenuHandler } = require('./messMenu');
 
+test('partial menus keep the right dishes when dates are sparse and unsorted', () => {
+    const book = new ExcelJS.Workbook();
+    const sheet = book.addWorksheet('Menu');
+    sheet.addRow(['Menu', null, 'January 1, 2027', null, 'Notes', 46389, 46388]);
+    sheet.addRow([]);
+    sheet.addRow(['Breakfast', 'Main', 'Toast', 'Undated', 'Notes', '-', '']);
+    sheet.addRow(['Lunch', 'Rice']);
+    sheet.getCell('K1').value = new Date('2026-12-31T00:00:00Z');
+    sheet.getCell('K4').value = 'Pulao';
+    const days = parseMenu(book);
+    assert.deepEqual(days.map(day => day.date), ['2026-12-31', '2027-01-01']);
+    assert.deepEqual(days.map(day => day.meals.map(m => m.items[0].dish)), [['Pulao'], ['Toast']]);
+});
+
+test('empty, single-day and longer menus include only populated date columns', () => {
+    const book = new ExcelJS.Workbook();
+    const sheet = book.addWorksheet('Menu');
+    sheet.getCell('A3').value = 'Lunch';
+    sheet.getCell('B3').value = 'Main';
+    assert.deepEqual(parseMenu(book), []);
+    for (let i = 0; i < 12; i++) {
+        sheet.getCell(1, i + 3).value = 46383 + i;
+        sheet.getCell(3, i + 3).value = 'Dish ' + i;
+        assert.equal(parseMenu(book).length, i + 1);
+    }
+});
+
 test('menu preserves merged shared dishes and separate entries under one category', () => {
     const book = new ExcelJS.Workbook();
     const sheet = book.addWorksheet('Menu');

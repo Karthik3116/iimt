@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { Calendar, Coffee, ExternalLink, Moon, RefreshCw, Sun, Sunrise } from 'lucide-react';
 import { API_BASE_URL } from './config';
@@ -9,13 +9,33 @@ const icons = { breakfast: Sunrise, lunch: Sun, snacks: Coffee, dinner: Moon };
 const formatDay = (date, options) =>
   new Date(date).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', ...options });
 
+const campusDate = () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Kolkata' });
+
 export default function MessMenu() {
   const [menu, setMenu] = useState(null);
   const [chosen, setChosen] = useState('');
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [loading, setLoading] = useState(true);
-  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Kolkata' });
+  const [today, setToday] = useState(campusDate);
+  const selectedButton = useRef(null);
+
+  useEffect(() => {
+    const checkDate = () => {
+      const now = campusDate();
+      if (now !== today) {
+        setToday(now);
+        setChosen('');
+        setAttempt(n => n + 1);
+      }
+    };
+    const timer = setInterval(checkDate, 60000);
+    document.addEventListener('visibilitychange', checkDate);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', checkDate);
+    };
+  }, [today]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -24,7 +44,7 @@ export default function MessMenu() {
       signal: controller.signal,
       timeout: 30000
     }).then(({ data }) => {
-      if (!data?.days?.length) throw new Error('Missing menu');
+      if (!Array.isArray(data?.days)) throw new Error('Missing menu');
       if (!controller.signal.aborted) {
         setMenu(data);
         setFailed(false);
@@ -39,8 +59,15 @@ export default function MessMenu() {
 
   const days = menu?.days || [];
   const current = days.find(day => day.date === today);
-  const selected = days.find(day => day.date === chosen) || current || days[0];
+  const selected = days.find(day => day.date === chosen) || current;
   const isTodaySelected = Boolean(current && selected === current);
+
+  useEffect(() => {
+    const button = selectedButton.current;
+    if (!button) return;
+    const strip = button.parentElement;
+    strip.scrollLeft = button.offsetLeft - (strip.clientWidth - button.offsetWidth) / 2;
+  }, [selected]);
 
   return (
     <section className="mess" aria-label="Mess Menu">
@@ -102,11 +129,14 @@ export default function MessMenu() {
         </p>
       )}
 
-      {selected && (
+      {menu && !days.length && (
+        <p className="mess-banner" role="status">No menus have been published yet.</p>
+      )}
+      {days.length > 0 && (
         <>
-          {!current && (
+          {!selected && (
             <p className="mess-banner" role="status">
-              The sheet has no menu for today. Showing the available week.
+              Today’s menu hasn’t been posted. Select a date to view its menu.
             </p>
           )}
 
@@ -116,6 +146,7 @@ export default function MessMenu() {
               return (
                 <button
                   key={day.date}
+                  ref={day === selected ? selectedButton : null}
                   type="button"
                   className="mess-day-btn"
                   data-today={isToday || undefined}
@@ -127,13 +158,14 @@ export default function MessMenu() {
                     {formatDay(day.date, { weekday: 'short' })}
                   </span>
                   <strong className="mess-day-num">{day.date.slice(-2)}</strong>
+                  <span className="mess-day-name">{formatDay(day.date, { month: 'short' })}</span>
                   {isToday && <span className="mess-today-dot" aria-hidden="true" />}
                 </button>
               );
             })}
           </div>
 
-          <div className="mess-meals">
+          {selected && <div className="mess-meals">
             {selected.meals.map(meal => {
               const Icon = icons[meal.name.toLowerCase()] || Coffee;
               return (
@@ -161,7 +193,7 @@ export default function MessMenu() {
                 </article>
               );
             })}
-          </div>
+          </div>}
         </>
       )}
 

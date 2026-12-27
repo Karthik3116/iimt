@@ -8,43 +8,50 @@ const ttl = 10 * 60 * 1000;
 
 function menuDate(cell) {
     const value = cell.result ?? cell.value;
+    if (typeof value !== 'number' && !(value instanceof Date) &&
+        !/\b\d{4}\b/.test(cell.text)) return null;
     const date = value instanceof Date ? value :
-        typeof value === 'number' ? new Date((value - 25569) * 86400000) :
+        typeof value === 'number' ? new Date((Math.floor(value) - 25569) * 86400000) :
         new Date(cell.text.trim() + ' UTC');
-    if (!Number.isFinite(date.getTime())) throw new Error('Invalid menu date');
+    if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() < 2000) return null;
     return date.toISOString().slice(0, 10);
 }
 
 function parseMenu(workbook) {
     const sheet = workbook.getWorksheet('Menu');
     if (!sheet) throw new Error('Missing Menu sheet');
-    const days = Array.from({ length: 7 }, (_, i) => ({
-        date: menuDate(sheet.getCell(1, i + 3)), meals: []
-    }));
+    // Keep original column numbers even when headers are blank or out of order.
+    const columns = [];
+    sheet.getRow(1).eachCell((cell, column) => {
+        if (column < 3 || cell.master !== cell) return;
+        const date = menuDate(cell);
+        if (date) columns.push({ column, date, meals: [] });
+    });
     const seen = new Set();
     for (let row = 3; row <= Math.min(sheet.rowCount, 100); row++) {
         const heading = sheet.getCell(row, 1).master.text.trim();
         const match = heading.match(/^(Breakfast|Lunch|Snacks|Dinner)\s*(?:\(([^)]+)\))?/i);
         if (!match) continue;
         const label = sheet.getCell(row, 2).master.text.trim();
-        days.forEach(({ meals }, i) => {
+        columns.forEach(({ meals, column }) => {
             if (meals.at(-1)?.name !== match[1]) {
                 meals.push({ name: match[1], time: match[2] || '', items: [] });
             }
-            // A shared row spans all seven days. A vertical merge spans one dish.
-            const cell = sheet.getCell(row, i + 3).master;
-            const key = i + '-' + cell.address;
+            // A shared row spans multiple dates. A vertical merge spans one dish.
+            const cell = sheet.getCell(row, column).master;
+            const key = column + '-' + cell.address;
             const dish = cell.text.trim();
             if (!label || !dish || /^[-–—]+$/.test(dish) || seen.has(key)) return;
             seen.add(key);
             meals.at(-1).items.push({ label, dish });
         });
     }
-    if (new Set(days.map(d => d.date)).size !== 7 ||
-        days.some(day => !day.meals.some(meal => meal.items.length))) {
-        throw new Error('Incomplete menu');
+    const published = new Map();
+    for (const { date, meals } of columns) {
+        const available = meals.filter(meal => meal.items.length);
+        if (available.length && !published.has(date)) published.set(date, { date, meals: available });
     }
-    return days;
+    return [...published.values()].sort((a, b) => a.date.localeCompare(b.date));
 }
 
 let client;
