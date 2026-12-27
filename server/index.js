@@ -72,6 +72,12 @@ const globalLimiter = rateLimit({
 });
 app.use('/api', globalLimiter);
 
+const googleLoginLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    max: 100,
+    message: { error: "Too many Google login attempts from this IP, please try again after an hour." }
+});
+
 const strictLimiter = rateLimit({
     windowMs: 60 * 60 * 1000,
     max: 15,
@@ -391,7 +397,7 @@ app.get("/", async (req, res) => {
     return res.json("Backend is running blazingly fast 🚀");
 });
 
-app.post('/api/auth/google', strictLimiter, async (req, res) => {
+app.post('/api/auth/google', googleLoginLimiter, async (req, res) => {
     const { token } = req.body;
     try {
         const ticket = await client.verifyIdToken({
