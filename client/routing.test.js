@@ -172,6 +172,26 @@ test('healthy server rate limit does not replay requests or switch', async t => 
   assert.deepEqual(urls, ['/api/backend', '/api/backend', origins.primary + '/health/ready']);
 });
 
+test('a rate-limited admin probe keeps the serving API for the next refresh', async t => {
+  const resolver = t.mock.method(globalThis, 'fetch', async (_, options) =>
+    Response.json({ active: options?.method === 'POST' ? 'primary' : 'secondary' }));
+  const endpoint = '/api/admin/routing-status';
+  const requests = [];
+  const api = axios.create({ adapter: async config => {
+    requests.push(config.url);
+    if (requests.length === 1) {
+      throw Object.assign(new Error('Rate limited'), { config, response: { status: 429 } });
+    }
+    return { config, status: 200, data: { servingInstance: 'secondary' } };
+  } });
+  api.isCancel = axios.isCancel;
+  installRouting(api);
+  await assert.rejects(api.post(origins.primary + endpoint, { probe: true }), /Rate limited/);
+  await api.post(origins.primary + endpoint, { probe: false });
+  assert.deepEqual(requests, [origins.secondary + endpoint, origins.secondary + endpoint]);
+  assert.equal(resolver.mock.callCount(), 1);
+});
+
 test('an OLT relay failure does not switch backends or replay the attendance request', async t => {
   const resolver = t.mock.method(globalThis, 'fetch', async () => Response.json({ active: 'secondary' }));
   const api = axios.create({ adapter: async config => {
