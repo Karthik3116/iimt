@@ -437,6 +437,12 @@
   white-space: nowrap;
 }
 
+.mess-card-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+}
+
 /* Dish Tile Grid — compact & easy to scan */
 .mess-grid {
   display: grid;
@@ -479,6 +485,58 @@
   font-size: 0.9rem;
   font-weight: 500;
   line-height: 1.4;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+/* Full-width Common Items bar pinned at the bottom of the card */
+.mess-common-section {
+  margin-top: auto;
+  padding: 14px 16px 16px;
+  border-top: 1px dashed color-mix(in srgb, var(--border-color) 85%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mess-common-section:first-child {
+  border-top: none;
+  padding-top: 16px;
+}
+
+.mess-meals-single .mess-common-section {
+  padding: 14px 18px 18px;
+}
+
+.mess-meals-single .mess-common-section:first-child {
+  padding-top: 18px;
+}
+
+.mess-common-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mess-common-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--meal-accent, var(--accent-gold));
+  padding-left: 2px;
+}
+
+.mess-common-bar {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 12px 15px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--meal-accent, var(--accent-gold)) 7%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--meal-accent, var(--accent-gold)) 32%, var(--border-color));
+  font-size: 0.88rem;
+  font-weight: 500;
+  line-height: 1.55;
   color: var(--text-primary);
   overflow-wrap: anywhere;
 }
@@ -577,6 +635,16 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
     padding: 12px;
+  }
+
+  .mess-common-section,
+  .mess-meals-single .mess-common-section {
+    padding: 12px;
+  }
+
+  .mess-common-bar {
+    padding: 10px 12px;
+    font-size: 0.84rem;
   }
 }
 

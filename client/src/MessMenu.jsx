@@ -22,6 +22,8 @@ const sheet =
 
 const icons = { breakfast: Sunrise, lunch: Sun, snacks: Coffee, dinner: Moon };
 
+const isCommonItem = label => /common\s*items?/i.test(label || '');
+
 const formatDay = (date, options) =>
   new Date(date).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', ...options });
 
@@ -121,7 +123,6 @@ export default function MessMenu() {
     stripRef.current.scrollBy({ left: dir * 240, behavior: 'smooth' });
   };
 
-  // Resolve meals to display based on active tab & search query
   const visibleMeals = useMemo(() => {
     if (!selected?.meals) return [];
     const q = query.trim().toLowerCase();
@@ -349,6 +350,9 @@ export default function MessMenu() {
                     const key = meal.name.toLowerCase();
                     const Icon = icons[key] || Coffee;
                     const isNow = isTodaySelected && key === currentMealKey;
+                    const regularItems = meal.items.filter(item => !isCommonItem(item.label));
+                    const commonItems = meal.items.filter(item => isCommonItem(item.label));
+
                     return (
                       <article className="mess-card" data-meal={key} key={meal.name}>
                         <div className="mess-card-head">
@@ -363,13 +367,28 @@ export default function MessMenu() {
                         </div>
 
                         {meal.items.length ? (
-                          <div className="mess-grid">
-                            {meal.items.map(({ label, dish }, i) => (
-                              <div className="mess-item" key={i}>
-                                <span className="mess-item-label">{label}</span>
-                                <span className="mess-item-dish">{dish || '—'}</span>
+                          <div className="mess-card-body">
+                            {regularItems.length > 0 && (
+                              <div className="mess-grid">
+                                {regularItems.map(({ label, dish }, i) => (
+                                  <div className="mess-item" key={i}>
+                                    <span className="mess-item-label">{label}</span>
+                                    <span className="mess-item-dish">{dish || '—'}</span>
+                                  </div>
+                                ))}
                               </div>
-                            ))}
+                            )}
+
+                            {commonItems.length > 0 && (
+                              <div className="mess-common-section">
+                                {commonItems.map(({ label, dish }, i) => (
+                                  <div className="mess-common-group" key={i}>
+                                    <span className="mess-common-label">{label}</span>
+                                    <div className="mess-common-bar">{dish || '—'}</div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                           </div>
                         ) : (
                           <p className="mess-empty">Menu pending</p>
