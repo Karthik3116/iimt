@@ -233,7 +233,7 @@ export const getInjectedStyles = (hasTasksToday) => `
 
       .mobile-bottom-nav {
         display: grid !important;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
+        grid-template-columns: repeat(4, minmax(0, 1fr));
         align-items: center;
         gap: 4px;
         position: fixed;
@@ -271,7 +271,7 @@ export const getInjectedStyles = (hasTasksToday) => `
         justify-content: center;
         gap: 4px;
         font-family: inherit;
-        font-size: 0.78rem;
+        font-size: clamp(10px, 2.9vw, 12.5px);
         font-weight: 500;
         line-height: 1.1;
         cursor: pointer;

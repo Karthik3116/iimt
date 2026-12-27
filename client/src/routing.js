@@ -69,7 +69,7 @@ export function installRouting(axios, base = origins.primary) {
     if (config?.isLogin && error.response?.status < 500) throw error;
     // Let Network Probe pause on its own rate limit without reporting an outage.
     if (config?.url?.endsWith('/api/admin/routing-status') && error.response?.status === 429) throw error;
-    if (!failed || config.retried || error.response?.data?.source === 'olt-relay' || axios.isCancel(error) ||
+    if (!failed || config.retried || ['olt-relay', 'mess-menu'].includes(error.response?.data?.source) || axios.isCancel(error) ||
         (error.response && error.response.status < 500 && ![403, 429].includes(error.response.status))) throw error;
     // A slow request may fail after a sibling already switched servers.
     const next = selected === failed ? await select(failed, config.isLogin) : selected;

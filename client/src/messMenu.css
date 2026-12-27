@@ -1,0 +1,65 @@
+.mess {
+  max-width: 950px;
+  margin: 0 auto;
+  color: var(--text-primary);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+.mess header, .mess footer, .mess h2, .mess a {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mess header, .mess footer { justify-content: space-between; }
+.mess h1 { font-size: 1.55rem; letter-spacing: -.04em; margin-bottom: 5px; }
+.mess p, .mess footer { font-size: .81rem; color: var(--text-secondary); }
+.mess p[role] { line-height: 1.6; color: var(--accent-gold); }
+.mess button, .mess article {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 16px;
+}
+.mess button {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 10px 0;
+  font: inherit;
+  font-size: .72rem;
+  color: var(--text-secondary);
+  border-radius: 12px;
+  cursor: pointer;
+}
+.mess header button { width: 42px; color: var(--accent-gold); }
+.mess button:disabled { opacity: .5; }
+.mess button:hover { border-color: var(--accent-gold); }
+.mess-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; }
+.mess-days strong { color: var(--text-primary); font-size: 1rem; }
+.mess-days button[aria-pressed=true] { background: #f0c85c; border-color: #f0c85c; color: #171717; font-weight: 700; }
+.mess-days button[aria-pressed=true] strong { color: inherit; }
+.mess-meals { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr)); }
+.mess article { padding: 16px; }
+.mess h2 { font-size: 1rem; padding-bottom: 12px; }
+.mess h2 svg, .mess a { color: var(--accent-gold); }
+.mess h2 span { margin-left: auto; font-size: .71rem; font-weight: 500; color: var(--text-secondary); }
+.mess dl > div {
+  display: grid;
+  grid-template-columns: 32% 1fr;
+  gap: 12px;
+  padding: 9px 0;
+  border-top: 1px solid var(--border-color);
+  font-size: .85rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.mess dt { color: var(--text-secondary); font-size: .78rem; }
+.mess dd { font-weight: 500; }
+.mess footer { flex-wrap: wrap; font-size: .75rem; }
+.mess a { text-decoration: none; }
+@media (max-width: 380px) {
+  .mess h2 { flex-wrap: wrap; }
+  .mess h2 span { font-size: .65rem; }
+  .mess article { padding: 12px; }
+  .mess-days { gap: 3px; }
+}

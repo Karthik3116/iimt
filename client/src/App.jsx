@@ -4,7 +4,7 @@ import { GoogleOAuthProvider, GoogleLogin, googleLogout } from '@react-oauth/goo
 import {
   Clock, User as UserIcon, Info, Calendar, Table2, CalendarSync, LogOut,
   RefreshCw, ChevronLeft, ChevronRight, Hand, MessageSquare, ListTodo,
-  Settings, Download, Share, ClipboardCheck, ChevronDown, X, Sparkles
+  Settings, Download, Share, ClipboardCheck, ChevronDown, X, Sparkles, Utensils
 } from 'lucide-react';
 import { Analytics } from '@vercel/analytics/react';
 
@@ -12,6 +12,7 @@ import { Analytics } from '@vercel/analytics/react';
 import { TodoModal, TodoSummaryBar } from './TodoWidgets';
 import AdminPortal from './Admin';
 import AttendanceTab from './AttendanceTab';
+import MessMenu from './MessMenu';
 import { getInjectedStyles } from './injectedStyles';
 import {
   SECTIONS,
@@ -340,6 +341,10 @@ function StudentPortal() {
   // }, []);
 
   const handleTabChange = (tab) => {
+    if (tab === 'mess' || activeTab === 'mess') {
+      document.querySelector('.dashboard-layout')?.scrollTo(0, 0);
+      document.querySelector('.main-content')?.scrollTo(0, 0);
+    }
     setActiveTab(tab);
     trackEvent('tab_click', `tab_${tab}`);
   };
@@ -1330,7 +1335,7 @@ function StudentPortal() {
         onUpdate={handleUpdateTodos}
       />
 
-      {showSwipeHint && (
+      {showSwipeHint && activeTab === 'timetable' && (
         <div
           className="swipe-tutorial-overlay"
           onClick={dismissSwipeHint}
@@ -1604,9 +1609,12 @@ function StudentPortal() {
                 />
               )}
             </button>
+            <button className={`nav-btn ${activeTab === 'mess' ? 'active' : ''}`} onClick={() => handleTabChange('mess')}>
+              <Utensils size={18} /> Mess Menu
+            </button>
           </div>
 
-          {activeTab !== 'attendance' && (
+          {activeTab !== 'attendance' && activeTab !== 'mess' && (
             <div className="section-selector-container">
               <span className="section-label">
                 Select Section
@@ -1733,7 +1741,8 @@ function StudentPortal() {
         </aside>
 
         <main className="main-content">
-          {loading && (
+          {activeTab === 'mess' && <MessMenu />}
+          {activeTab !== 'mess' && loading && (
             <div className="satisfying-loader-container">
               <div className="dot-wave">
                 <div className="dot"></div>
@@ -1747,7 +1756,7 @@ function StudentPortal() {
             </div>
           )}
 
-          {error && (
+          {activeTab !== 'mess' && error && (
             <div
               className="empty-state"
               style={{ color: '#eb3223' }}
@@ -1756,7 +1765,7 @@ function StudentPortal() {
             </div>
           )}
 
-          {!loading && !error && (
+          {activeTab !== 'mess' && !loading && !error && (
             <>
               {/* --- 5-DAY FEATURE BANNER --- */}
               {showFeatureBanner &&
@@ -2341,6 +2350,15 @@ function StudentPortal() {
                 aria-hidden="true"
               />
             )}
+          </button>
+          <button
+            type="button"
+            className={`mobile-bottom-nav-btn ${activeTab === 'mess' ? 'active' : ''}`}
+            onClick={() => handleTabChange('mess')}
+            aria-current={activeTab === 'mess' ? 'page' : undefined}
+          >
+            <Utensils size={24} />
+            <span>Mess Menu</span>
           </button>
         </nav>
       </div>

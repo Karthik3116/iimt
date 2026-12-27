@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const { createOltRelay, isHealthyRelay } = require('./oltRelay');
+const { createMenuHandler } = require('./messMenu');
 const ExcelJS = require('exceljs');
 const mongoose = require('mongoose');
 const { OAuth2Client } = require('google-auth-library');
@@ -2394,6 +2395,8 @@ const runBackgroundDaemon = async () => {
         setTimeout(runBackgroundDaemon, CACHE_TTL_MS);
     }
 };
+
+app.get('/api/mess-menu', authenticateUser, createMenuHandler());
 
 app.get('/api/timetable/:section', authenticateUser, async (req, res) => {
     const section = req.params.section.toUpperCase();
