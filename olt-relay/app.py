@@ -1185,6 +1185,3 @@ def olt_fetch(payload: FetchRequest, x_relay_secret: str = Header(default="")):
         return JSONResponse(status_code=502, content={"code": code, "error": message})
     finally:
         browser_lock.release()
-
-
-// just removed commented code
