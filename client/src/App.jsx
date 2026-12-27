@@ -95,7 +95,10 @@ function StudentPortal() {
   const [isReloading, setIsReloading] = useState(false);
 
   // --- ATTENDANCE STATE ---
-  const [hasOltCreds, setHasOltCreds] = useState(false);
+  // Only a confirmed false should trigger OLT setup. A restored session starts unknown.
+  const [hasOltCreds, setHasOltCreds] = useState(null);
+  const [oltCheckFailed, setOltCheckFailed] = useState(false);
+  const profileRequest = useRef(0);
   const [showOltPopup, setShowOltPopup] = useState(false);
   const [attendanceData, setAttendanceData] = useState(null);
   const [isFetchingAttendance, setIsFetchingAttendance] = useState(false);
@@ -232,12 +235,17 @@ function StudentPortal() {
   };
 
   const fetchUserProfile = async (token) => {
+    const request = ++profileRequest.current;
+    setOltCheckFailed(false);
     try {
       const res = await axios.get(`${API_BASE_URL}/api/user/me`, { headers: { Authorization: `Bearer ${token}` } });
+      if (request !== profileRequest.current) return;
       const savedSection = res.data?.user?.defaultSection;
       const savedTerm = res.data?.user?.defaultTerm;
       
-      setHasOltCreds(res.data?.user?.hasOltCreds || false);
+      const linked = res.data?.user?.hasOltCreds;
+      if (typeof linked === 'boolean') setHasOltCreds(linked);
+      else setOltCheckFailed(true);
       if (savedSection && SECTIONS.includes(savedSection)) {
         setSection(savedSection);
         localStorage.setItem(SECTION_STORAGE_KEY, savedSection);
@@ -246,8 +254,8 @@ function StudentPortal() {
         setTerm(savedTerm);
         localStorage.setItem('iimt_term', savedTerm);
       }
-    } catch (err) {
-      console.error("Failed to fetch user profile", err);
+    } catch {
+      if (request === profileRequest.current) setOltCheckFailed(true);
     }
   };
 
@@ -455,7 +463,7 @@ function StudentPortal() {
 
       if (!res.data?.user || !res.data?.token) throw new Error('Invalid sign-in response');
       setUser(res.data.user);
-      setHasOltCreds(res.data.user.hasOltCreds);
+      setHasOltCreds(res.data.user.hasOltCreds ?? null);
 
       localStorage.setItem(
         'iimt_user',
@@ -490,6 +498,12 @@ function StudentPortal() {
     trackEvent('auth', 'logout');
 
     googleLogout();
+    profileRequest.current++;
+    setHasOltCreds(null);
+    setOltCheckFailed(false);
+    setShowOltPopup(false);
+    setShowCredsForm(false);
+    setAttendanceData(null);
     setUser(null);
     setTodos({});
 
@@ -670,7 +684,10 @@ function StudentPortal() {
         }
       );
 
+      if (token !== localStorage.getItem('iimt_token')) return;
+      profileRequest.current++;
       setHasOltCreds(true);
+      setShowOltPopup(false);
       setShowCredsForm(false);
 
       fetchAttendance();
@@ -1006,7 +1023,7 @@ function StudentPortal() {
       <style>{injectedStyles}</style>
 
       {/* --- LIVE ATTENDANCE POPUP FOR NEW USERS --- */}
-      {showOltPopup && (
+      {showOltPopup && hasOltCreds === false && (
         <div className="modal-overlay">
           <div className="modal-content olt-glow-modal">
             <ClipboardCheck
@@ -1571,7 +1588,7 @@ function StudentPortal() {
               Attendance
 
               {(
-                !hasOltCreds &&
+                hasOltCreds === false &&
                 !sessionStorage.getItem(
                   'olt_popup_dismissed'
                 )
@@ -1815,6 +1832,8 @@ function StudentPortal() {
               {activeTab === 'attendance' && (
                 <AttendanceTab
                   hasOltCreds={hasOltCreds}
+                  oltCheckFailed={oltCheckFailed}
+                  retryOltCheck={() => fetchUserProfile(localStorage.getItem('iimt_token'))}
                   showCredsForm={showCredsForm}
                   setShowCredsForm={setShowCredsForm}
                   saveCredentials={saveCredentials}
@@ -2312,7 +2331,7 @@ function StudentPortal() {
             <span>Attendance</span>
 
             {(
-              !hasOltCreds &&
+              hasOltCreds === false &&
               !sessionStorage.getItem(
                 'olt_popup_dismissed'
               )

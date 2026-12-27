@@ -125,6 +125,8 @@ function AttendanceLoading() {
 
 function AttendanceTab({
   hasOltCreds,
+  oltCheckFailed,
+  retryOltCheck,
   showCredsForm,
   setShowCredsForm,
   saveCredentials,
@@ -144,7 +146,16 @@ function AttendanceTab({
 }) {
   const errorNotice = <AttendanceError message={attendanceError} />;
 
-  if (!hasOltCreds || showCredsForm) {
+  if (typeof hasOltCreds !== 'boolean') {
+    return (
+      <div className="empty-state" role="status">
+        <p>{oltCheckFailed ? 'Could not check your OLT account.' : 'Checking your OLT account…'}</p>
+        {oltCheckFailed && <button className="btn-submit" onClick={retryOltCheck}>Try again</button>}
+      </div>
+    );
+  }
+
+  if (hasOltCreds === false || showCredsForm) {
     return (
       <CredentialForm
         onSubmit={saveCredentials}
