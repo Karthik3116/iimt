@@ -1,11 +1,17 @@
 .mess {
-  max-width: 960px;
+  max-width: 1020px;
   margin: 0 auto;
   color: var(--text-primary);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 20px;
+  gap: 18px;
 }
+
+/* Per-meal subtle accent variables */
+[data-meal='breakfast'] { --meal-accent: #f59e0b; }
+[data-meal='lunch']     { --meal-accent: #eab308; }
+[data-meal='snacks']    { --meal-accent: #fb7185; }
+[data-meal='dinner']    { --meal-accent: #60a5fa; }
 
 /* Header */
 .mess-header {
@@ -13,15 +19,15 @@
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding-bottom: 16px;
+  padding-bottom: 14px;
   border-bottom: 1px solid var(--border-color);
 }
 
 .mess-title h1 {
-  font-size: 1.6rem;
+  font-size: 1.55rem;
   font-weight: 700;
   letter-spacing: -0.03em;
-  margin: 0 0 6px;
+  margin: 0 0 5px;
 }
 
 .mess-subtitle {
@@ -30,7 +36,7 @@
   flex-wrap: wrap;
   gap: 8px;
   margin: 0;
-  font-size: 0.85rem;
+  font-size: 0.86rem;
   color: var(--text-secondary);
 }
 
@@ -39,9 +45,9 @@
   align-items: center;
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   font-weight: 700;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.04em;
   text-transform: uppercase;
   background: color-mix(in srgb, var(--accent-gold) 18%, transparent);
   color: var(--accent-gold);
@@ -55,16 +61,15 @@
   flex-shrink: 0;
 }
 
-/* Shared button styling */
 .mess-today-btn,
 .mess-icon-btn,
-.mess-day-btn {
+.mess-strip-nav {
   font: inherit;
   background: var(--bg-surface);
   border: 1px solid var(--border-color);
   color: var(--text-secondary);
   cursor: pointer;
-  transition: border-color 0.18s ease, background-color 0.18s ease, color 0.18s ease, transform 0.12s ease;
+  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
 }
 
 .mess-today-btn {
@@ -135,55 +140,89 @@
   border-left: 3px solid var(--accent-gold);
 }
 
-/* Day strip */
-.mess-days {
-  display: flex;
-  position: relative;
-  overflow-x: auto;
-  min-width: 0;
-  scrollbar-width: thin;
-  gap: 8px;
-  padding: 8px;
+/* Date strip shell */
+.mess-days-shell {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
   background: var(--bg-surface);
   border: 1px solid var(--border-color);
   border-radius: 16px;
 }
 
+.mess-strip-nav {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 54px;
+  border-radius: 10px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.mess-strip-nav:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+}
+
+.mess-days {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  min-width: 0;
+  scrollbar-width: none;
+  scroll-behavior: smooth;
+}
+
+.mess-days::-webkit-scrollbar {
+  display: none;
+}
+
 .mess-day-btn {
-  flex: 1 0 48px;
+  flex: 0 0 58px;
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 3px;
-  padding: 10px 4px 12px;
+  gap: 2px;
+  padding: 8px 4px 11px;
+  font: inherit;
   border-radius: 11px;
-  border-color: transparent;
+  border: 1px solid transparent;
   background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
 }
 
 .mess-day-btn:hover {
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
   border-color: var(--border-color);
-  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
 }
 
-.mess-day-name {
-  font-size: 0.7rem;
-  font-weight: 500;
+.mess-day-week,
+.mess-day-month {
+  font-size: 0.66rem;
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+  opacity: 0.85;
 }
 
 .mess-day-num {
   font-size: 1.05rem;
   font-weight: 700;
   color: var(--text-primary);
+  line-height: 1.2;
 }
 
 .mess-today-dot {
   position: absolute;
-  bottom: 5px;
+  bottom: 4px;
   width: 5px;
   height: 5px;
   border-radius: 50%;
@@ -205,59 +244,192 @@
   background: #171717;
 }
 
-/* Meal cards */
+/* Toolbar: Meal Tabs + Search */
+.mess-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.mess-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mess-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 13px;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 11px;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.mess-tab:hover {
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--meal-accent, var(--accent-gold)) 50%, var(--border-color));
+}
+
+.mess-tab[aria-selected='true'] {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--meal-accent, var(--accent-gold)) 16%, var(--bg-surface));
+  border-color: var(--meal-accent, var(--accent-gold));
+}
+
+.mess-tab[aria-selected='true'] svg {
+  color: var(--meal-accent, var(--accent-gold));
+}
+
+.mess-now-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.64rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  background: var(--meal-accent, var(--accent-gold));
+  color: #141414;
+}
+
+/* Search input */
+.mess-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 220px;
+  max-width: 280px;
+}
+
+.mess-search-icon {
+  position: absolute;
+  left: 12px;
+  color: var(--text-secondary);
+  pointer-events: none;
+}
+
+.mess-search input {
+  width: 100%;
+  height: 38px;
+  padding: 0 32px 0 34px;
+  font: inherit;
+  font-size: 0.82rem;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 11px;
+  outline: none;
+  transition: border-color 0.16s ease;
+}
+
+.mess-search input:focus {
+  border-color: var(--accent-gold);
+}
+
+.mess-search input::placeholder {
+  color: var(--text-secondary);
+  opacity: 0.75;
+}
+
+.mess-search-clear {
+  position: absolute;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.mess-search-clear:hover {
+  color: var(--text-primary);
+}
+
+/* Meals layout */
 .mess-meals {
   display: grid;
   gap: 18px;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
+}
+
+.mess-meals-single {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .mess-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-color);
+  border-top: 3px solid var(--meal-accent, var(--accent-gold));
   border-radius: 18px;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  transition: border-color 0.2s ease, transform 0.2s ease;
-}
-
-.mess-card:hover {
-  border-color: color-mix(in srgb, var(--accent-gold) 45%, var(--border-color));
 }
 
 .mess-card-head {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 14px 18px;
-  background: color-mix(in srgb, var(--text-primary) 3%, transparent);
+  gap: 12px;
+  padding: 15px 18px;
+  background: color-mix(in srgb, var(--meal-accent, var(--accent-gold)) 6%, transparent);
   border-bottom: 1px solid var(--border-color);
 }
 
 .mess-meal-icon {
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   border-radius: 10px;
-  color: var(--accent-gold);
-  background: color-mix(in srgb, var(--accent-gold) 14%, transparent);
+  color: var(--meal-accent, var(--accent-gold));
+  background: color-mix(in srgb, var(--meal-accent, var(--accent-gold)) 16%, transparent);
   flex-shrink: 0;
 }
 
-.mess-card-head h2 {
+.mess-card-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mess-card-title h2 {
   margin: 0;
-  font-size: 1.02rem;
+  font-size: 1.08rem;
   font-weight: 700;
   letter-spacing: -0.01em;
 }
 
+.mess-live-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--meal-accent, var(--accent-gold));
+  background: color-mix(in srgb, var(--meal-accent, var(--accent-gold)) 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--meal-accent, var(--accent-gold)) 35%, transparent);
+}
+
 .mess-time {
   margin-left: auto;
-  padding: 4px 10px;
+  padding: 5px 11px;
   border-radius: 999px;
-  font-size: 0.72rem;
+  font-size: 0.74rem;
   font-weight: 600;
   color: var(--text-secondary);
   background: var(--bg-surface);
@@ -265,48 +437,89 @@
   white-space: nowrap;
 }
 
-/* Dish rows */
-.mess-list {
-  margin: 0;
-  padding: 6px 18px 12px;
-}
-
-.mess-row {
+/* Dish Tile Grid — compact & easy to scan */
+.mess-grid {
   display: grid;
-  grid-template-columns: minmax(90px, 32%) 1fr;
-  gap: 14px;
-  align-items: baseline;
-  padding: 11px 0;
-  border-bottom: 1px dashed color-mix(in srgb, var(--border-color) 85%, transparent);
-  font-size: 0.87rem;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+  gap: 10px;
+  padding: 16px;
 }
 
-.mess-row:last-child {
-  border-bottom: none;
+.mess-meals-single .mess-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 245px), 1fr));
+  gap: 12px;
+  padding: 18px;
 }
 
-.mess-row dt {
-  color: var(--text-secondary);
-  font-size: 0.78rem;
-  font-weight: 600;
+.mess-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--text-primary) 3.5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border-color) 75%, transparent);
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.mess-item:hover {
+  border-color: color-mix(in srgb, var(--meal-accent, var(--accent-gold)) 45%, var(--border-color));
+  background: color-mix(in srgb, var(--meal-accent, var(--accent-gold)) 6%, transparent);
+}
+
+.mess-item-label {
+  font-size: 0.69rem;
+  font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.05em;
+  color: var(--text-secondary);
 }
 
-.mess-row dd {
-  margin: 0;
+.mess-item-dish {
+  font-size: 0.9rem;
   font-weight: 500;
+  line-height: 1.4;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .mess-empty {
   margin: 0;
-  padding: 20px 18px;
-  font-size: 0.84rem;
+  padding: 24px 18px;
+  font-size: 0.85rem;
   color: var(--text-secondary);
   font-style: italic;
+}
+
+/* Empty search state */
+.mess-no-match {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 32px 16px;
+  text-align: center;
+  background: var(--bg-surface);
+  border: 1px dashed var(--border-color);
+  border-radius: 16px;
+  color: var(--text-secondary);
+  font-size: 0.88rem;
+}
+
+.mess-no-match p {
+  margin: 0;
+}
+
+.mess-no-match button {
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 7px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--accent-gold);
+  background: transparent;
+  color: var(--accent-gold);
+  cursor: pointer;
 }
 
 /* Footer */
@@ -336,35 +549,40 @@
 }
 
 /* Mobile tweaks */
-@media (max-width: 480px) {
+@media (max-width: 600px) {
   .mess-header {
     align-items: flex-start;
   }
 
-  .mess-days {
-    gap: 4px;
-    padding: 6px;
+  .mess-strip-nav {
+    display: none;
   }
 
-  .mess-day-btn {
-    padding: 8px 2px 11px;
+  .mess-days-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mess-search {
+    max-width: none;
+    width: 100%;
   }
 
   .mess-card-head {
     flex-wrap: wrap;
-    padding: 12px 14px;
+    padding: 13px 14px;
   }
 
-  .mess-time {
-    font-size: 0.68rem;
+  .mess-grid,
+  .mess-meals-single .mess-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    padding: 12px;
   }
+}
 
-  .mess-list {
-    padding: 4px 14px 10px;
-  }
-
-  .mess-row {
-    grid-template-columns: 1fr;
-    gap: 3px;
+@media (max-width: 380px) {
+  .mess-grid,
+  .mess-meals-single .mess-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

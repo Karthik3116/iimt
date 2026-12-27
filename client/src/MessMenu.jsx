@@ -1,23 +1,61 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
-import { Calendar, Coffee, ExternalLink, Moon, RefreshCw, Sun, Sunrise } from 'lucide-react';
+import {
+  Calendar,
+  ChevronLeft,
+  ChevronRight,
+  Coffee,
+  ExternalLink,
+  LayoutGrid,
+  Moon,
+  RefreshCw,
+  Search,
+  Sun,
+  Sunrise,
+  X
+} from 'lucide-react';
 import { API_BASE_URL } from './config';
 import './messMenu.css';
 
-const sheet = 'https://docs.google.com/spreadsheets/d/1wqSZaxIO1eIitBvrwXwQSyALZ2AimF2Ew1lr1onXVac/edit#gid=196188593';
+const sheet =
+  'https://docs.google.com/spreadsheets/d/1wqSZaxIO1eIitBvrwXwQSyALZ2AimF2Ew1lr1onXVac/edit#gid=196188593';
+
 const icons = { breakfast: Sunrise, lunch: Sun, snacks: Coffee, dinner: Moon };
+
 const formatDay = (date, options) =>
   new Date(date).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', ...options });
 
-const campusDate = () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Kolkata' });
+const campusDate = () =>
+  new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Kolkata' });
+
+const getActiveMealKey = () => {
+  const parts = new Date()
+    .toLocaleTimeString('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    })
+    .split(':')
+    .map(Number);
+  const mins = parts[0] * 60 + parts[1];
+  if (mins < 10 * 60 + 30) return 'breakfast';
+  if (mins < 15 * 60) return 'lunch';
+  if (mins < 18 * 60 + 30) return 'snacks';
+  return 'dinner';
+};
 
 export default function MessMenu() {
   const [menu, setMenu] = useState(null);
   const [chosen, setChosen] = useState('');
+  const [activeMeal, setActiveMeal] = useState(() => getActiveMealKey());
+  const [query, setQuery] = useState('');
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [loading, setLoading] = useState(true);
   const [today, setToday] = useState(campusDate);
+
+  const stripRef = useRef(null);
   const selectedButton = useRef(null);
 
   useEffect(() => {
@@ -26,6 +64,7 @@ export default function MessMenu() {
       if (now !== today) {
         setToday(now);
         setChosen('');
+        setActiveMeal(getActiveMealKey());
         setAttempt(n => n + 1);
       }
     };
@@ -39,21 +78,25 @@ export default function MessMenu() {
 
   useEffect(() => {
     const controller = new AbortController();
-    axios.get(`${API_BASE_URL}/api/mess-menu`, {
-      headers: { Authorization: 'Bearer ' + localStorage.getItem('iimt_token') },
-      signal: controller.signal,
-      timeout: 30000
-    }).then(({ data }) => {
-      if (!Array.isArray(data?.days)) throw new Error('Missing menu');
-      if (!controller.signal.aborted) {
-        setMenu(data);
-        setFailed(false);
-      }
-    }).catch(() => {
-      if (!controller.signal.aborted) setFailed(true);
-    }).finally(() => {
-      if (!controller.signal.aborted) setLoading(false);
-    });
+    axios
+      .get(`${API_BASE_URL}/api/mess-menu`, {
+        headers: { Authorization: 'Bearer ' + localStorage.getItem('iimt_token') },
+        signal: controller.signal,
+        timeout: 30000
+      })
+      .then(({ data }) => {
+        if (!Array.isArray(data?.days)) throw new Error('Missing menu');
+        if (!controller.signal.aborted) {
+          setMenu(data);
+          setFailed(false);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
     return () => controller.abort();
   }, [attempt]);
 
@@ -61,28 +104,65 @@ export default function MessMenu() {
   const current = days.find(day => day.date === today);
   const selected = days.find(day => day.date === chosen) || current;
   const isTodaySelected = Boolean(current && selected === current);
+  const currentMealKey = getActiveMealKey();
 
   useEffect(() => {
     const button = selectedButton.current;
-    if (!button) return;
-    const strip = button.parentElement;
-    strip.scrollLeft = button.offsetLeft - (strip.clientWidth - button.offsetWidth) / 2;
+    const strip = stripRef.current;
+    if (!button || !strip) return;
+    strip.scrollTo({
+      left: button.offsetLeft - (strip.clientWidth - button.offsetWidth) / 2,
+      behavior: 'smooth'
+    });
   }, [selected]);
+
+  const scrollStrip = dir => {
+    if (!stripRef.current) return;
+    stripRef.current.scrollBy({ left: dir * 240, behavior: 'smooth' });
+  };
+
+  // Resolve meals to display based on active tab & search query
+  const visibleMeals = useMemo(() => {
+    if (!selected?.meals) return [];
+    const q = query.trim().toLowerCase();
+
+    if (q) {
+      return selected.meals
+        .map(meal => ({
+          ...meal,
+          items: meal.items.filter(
+            ({ label, dish }) =>
+              label?.toLowerCase().includes(q) || dish?.toLowerCase().includes(q)
+          )
+        }))
+        .filter(meal => meal.items.length > 0);
+    }
+
+    if (activeMeal === 'all') return selected.meals;
+
+    const match = selected.meals.find(m => m.name.toLowerCase() === activeMeal);
+    return match ? [match] : selected.meals;
+  }, [selected, activeMeal, query]);
+
+  const isSingleView = !query.trim() && activeMeal !== 'all' && visibleMeals.length === 1;
 
   return (
     <section className="mess" aria-label="Mess Menu">
+      {/* Header */}
       <header className="mess-header">
         <div className="mess-title">
           <h1>Mess Menu</h1>
           {selected && (
             <p className="mess-subtitle">
               {isTodaySelected && <span className="mess-today-badge">Today</span>}
-              {formatDay(selected.date, {
-                weekday: 'long',
-                day: 'numeric',
-                month: 'long',
-                year: 'numeric'
-              })}
+              <span>
+                {formatDay(selected.date, {
+                  weekday: 'long',
+                  day: 'numeric',
+                  month: 'long',
+                  year: 'numeric'
+                })}
+              </span>
             </p>
           )}
         </div>
@@ -93,7 +173,10 @@ export default function MessMenu() {
               type="button"
               className="mess-today-btn"
               disabled={isTodaySelected}
-              onClick={() => setChosen(current.date)}
+              onClick={() => {
+                setChosen(current.date);
+                setActiveMeal(getActiveMealKey());
+              }}
               aria-label="Jump to today's menu"
             >
               <Calendar size={15} />
@@ -115,6 +198,7 @@ export default function MessMenu() {
         </div>
       </header>
 
+      {/* Banners */}
       {loading && (
         <p className="mess-banner" role="status">
           Checking the menu…
@@ -130,73 +214,184 @@ export default function MessMenu() {
       )}
 
       {menu && !days.length && (
-        <p className="mess-banner" role="status">No menus have been published yet.</p>
+        <p className="mess-banner" role="status">
+          No menus have been published yet.
+        </p>
       )}
+
       {days.length > 0 && (
         <>
           {!selected && (
             <p className="mess-banner" role="status">
-              Today’s menu hasn’t been posted. Select a date to view its menu.
+              Today’s menu hasn’t been posted. Select a date below to view its menu.
             </p>
           )}
 
-          <div className="mess-days" role="group" aria-label="Menu dates">
-            {days.map(day => {
-              const isToday = day === current;
-              return (
-                <button
-                  key={day.date}
-                  ref={day === selected ? selectedButton : null}
-                  type="button"
-                  className="mess-day-btn"
-                  data-today={isToday || undefined}
-                  aria-pressed={day === selected}
-                  aria-label={formatDay(day.date, { dateStyle: 'full' })}
-                  onClick={() => setChosen(day.date)}
-                >
-                  <span className="mess-day-name">
-                    {formatDay(day.date, { weekday: 'short' })}
-                  </span>
-                  <strong className="mess-day-num">{day.date.slice(-2)}</strong>
-                  <span className="mess-day-name">{formatDay(day.date, { month: 'short' })}</span>
-                  {isToday && <span className="mess-today-dot" aria-hidden="true" />}
-                </button>
-              );
-            })}
+          {/* Date Strip with Prev/Next arrows */}
+          <div className="mess-days-shell">
+            <button
+              type="button"
+              className="mess-strip-nav"
+              aria-label="Scroll dates left"
+              onClick={() => scrollStrip(-1)}
+            >
+              <ChevronLeft size={16} />
+            </button>
+
+            <div className="mess-days" ref={stripRef} role="group" aria-label="Menu dates">
+              {days.map(day => {
+                const isToday = day === current;
+                return (
+                  <button
+                    key={day.date}
+                    ref={day === selected ? selectedButton : null}
+                    type="button"
+                    className="mess-day-btn"
+                    data-today={isToday || undefined}
+                    aria-pressed={day === selected}
+                    aria-label={formatDay(day.date, { dateStyle: 'full' })}
+                    onClick={() => setChosen(day.date)}
+                  >
+                    <span className="mess-day-week">
+                      {formatDay(day.date, { weekday: 'short' })}
+                    </span>
+                    <strong className="mess-day-num">{day.date.slice(-2)}</strong>
+                    <span className="mess-day-month">
+                      {formatDay(day.date, { month: 'short' })}
+                    </span>
+                    {isToday && <span className="mess-today-dot" aria-hidden="true" />}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              className="mess-strip-nav"
+              aria-label="Scroll dates right"
+              onClick={() => scrollStrip(1)}
+            >
+              <ChevronRight size={16} />
+            </button>
           </div>
 
-          {selected && <div className="mess-meals">
-            {selected.meals.map(meal => {
-              const Icon = icons[meal.name.toLowerCase()] || Coffee;
-              return (
-                <article className="mess-card" key={meal.name}>
-                  <div className="mess-card-head">
-                    <span className="mess-meal-icon" aria-hidden="true">
-                      <Icon size={18} />
-                    </span>
-                    <h2>{meal.name}</h2>
-                    {meal.time && <span className="mess-time">{meal.time}</span>}
-                  </div>
+          {/* Meal Tabs + Search Bar */}
+          {selected && (
+            <>
+              <div className="mess-toolbar">
+                <div className="mess-tabs" role="tablist" aria-label="Filter by meal">
+                  {selected.meals.map(meal => {
+                    const key = meal.name.toLowerCase();
+                    const Icon = icons[key] || Coffee;
+                    const isActive = !query.trim() && activeMeal === key;
+                    const isNow = isTodaySelected && key === currentMealKey;
+                    return (
+                      <button
+                        key={meal.name}
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        className="mess-tab"
+                        data-meal={key}
+                        onClick={() => {
+                          setQuery('');
+                          setActiveMeal(key);
+                        }}
+                      >
+                        <Icon size={15} />
+                        <span>{meal.name}</span>
+                        {isNow && <span className="mess-now-pill">Now</span>}
+                      </button>
+                    );
+                  })}
 
-                  {meal.items.length ? (
-                    <dl className="mess-list">
-                      {meal.items.map(({ label, dish }, i) => (
-                        <div className="mess-row" key={i}>
-                          <dt>{label}</dt>
-                          <dd>{dish}</dd>
-                        </div>
-                      ))}
-                    </dl>
-                  ) : (
-                    <p className="mess-empty">Menu pending</p>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={!query.trim() && activeMeal === 'all'}
+                    className="mess-tab"
+                    onClick={() => {
+                      setQuery('');
+                      setActiveMeal('all');
+                    }}
+                  >
+                    <LayoutGrid size={15} />
+                    <span>All</span>
+                  </button>
+                </div>
+
+                <label className="mess-search">
+                  <Search size={15} className="mess-search-icon" aria-hidden="true" />
+                  <input
+                    type="search"
+                    value={query}
+                    onChange={e => setQuery(e.target.value)}
+                    placeholder="Find a dish (e.g. paneer, egg)…"
+                    aria-label="Search dishes in today's menu"
+                  />
+                  {query && (
+                    <button
+                      type="button"
+                      className="mess-search-clear"
+                      aria-label="Clear search"
+                      onClick={() => setQuery('')}
+                    >
+                      <X size={14} />
+                    </button>
                   )}
-                </article>
-              );
-            })}
-          </div>}
+                </label>
+              </div>
+
+              {/* Meals Area */}
+              {visibleMeals.length ? (
+                <div className={`mess-meals ${isSingleView ? 'mess-meals-single' : ''}`}>
+                  {visibleMeals.map(meal => {
+                    const key = meal.name.toLowerCase();
+                    const Icon = icons[key] || Coffee;
+                    const isNow = isTodaySelected && key === currentMealKey;
+                    return (
+                      <article className="mess-card" data-meal={key} key={meal.name}>
+                        <div className="mess-card-head">
+                          <span className="mess-meal-icon" aria-hidden="true">
+                            <Icon size={18} />
+                          </span>
+                          <div className="mess-card-title">
+                            <h2>{meal.name}</h2>
+                            {isNow && <span className="mess-live-tag">Serving / Up Next</span>}
+                          </div>
+                          {meal.time && <span className="mess-time">{meal.time}</span>}
+                        </div>
+
+                        {meal.items.length ? (
+                          <div className="mess-grid">
+                            {meal.items.map(({ label, dish }, i) => (
+                              <div className="mess-item" key={i}>
+                                <span className="mess-item-label">{label}</span>
+                                <span className="mess-item-dish">{dish || '—'}</span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="mess-empty">Menu pending</p>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="mess-no-match">
+                  <p>No dishes matching “{query}” on this day.</p>
+                  <button type="button" onClick={() => setQuery('')}>
+                    Clear search
+                  </button>
+                </div>
+              )}
+            </>
+          )}
         </>
       )}
 
+      {/* Footer */}
       <footer className="mess-footer">
         <a href={sheet} target="_blank" rel="noopener noreferrer">
           Open college sheet <ExternalLink size={14} />
