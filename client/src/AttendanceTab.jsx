@@ -232,9 +232,10 @@ function AttendanceTab({
   const allPending = subjects.length > 0 && subjects.every(sub =>
     sub.notStarted === true && !sub.total && !sub.classes?.length
   );
+  const timedOut = subjects.filter(sub => sub.timedOut).length;
   const sectionMismatch = attendanceFetchedSection && attendanceFetchedSection !== section;
 
-  if (!allPending && overallTotal === 0) {
+  if (!allPending && !timedOut && overallTotal === 0) {
     return (
       <div className="attendance-container">
         <div className="creds-card mismatch-card">
@@ -316,6 +317,18 @@ function AttendanceTab({
         <button className="btn-cancel" onClick={() => setShowCredsForm(true)}>Update Credentials</button>
       )}
 
+      {timedOut > 0 && (
+        <div className="attendance-summary-card" role="status" style={{ gap: 14, padding: '1.2rem' }}>
+          <AlertCircle size={26} color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+          <div style={{ flex: 1 }}>
+            <strong>{timedOut} {timedOut === 1 ? 'subject' : 'subjects'} timed out</strong>
+            <p style={{ margin: '6px 0 0', color: '#ddd', fontSize: '0.88rem', lineHeight: 1.5 }}>
+              {overallTotal > 0 && 'Totals include only the classes that loaded. '}Tap Sync to try again.
+            </p>
+          </div>
+        </div>
+      )}
+
       {allPending ? (
         <div className="attendance-summary-card" role="status" style={{ justifyContent: 'start', gap: 14, padding: '1.2rem' }}>
           <ClipboardCheck size={30} color="var(--accent-gold)" style={{ flexShrink: 0 }} />
@@ -332,7 +345,7 @@ function AttendanceTab({
             </p>
           </div>
         </div>
-      ) : (
+      ) : overallTotal > 0 && (
         <div className="attendance-summary-card">
           <div className="summary-stat">
             <div className="value">{overallAttended} / {overallTotal}</div>

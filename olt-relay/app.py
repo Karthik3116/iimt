@@ -77,6 +77,10 @@ BLOCKED_RESOURCE_PATTERNS = [
 CLOUDFLARE_WAIT = 15
 FIRST_SUBJECT_TIMEOUT = 22
 SUBJECT_TIMEOUT = 10
+REOPEN_TIMEOUT = 8
+PARALLEL_TIMEOUT = 18
+# Leave headroom for browser cleanup and the Node relay's 110-second HTTP limit.
+REPORT_DEADLINE = 95
 try:
     MAX_CONCURRENT = int(os.getenv("OLT_MAX_CONCURRENT", "2"))
 except ValueError:
@@ -332,17 +336,25 @@ def login(page, username: str, password: str, warm: bool) -> tuple[float, float]
 # ============================================================
 EMPTY_REPORT_JS = r"""
 // OLT puts "No Data" either under the form or in a merged table cell.
-const hasEmptyReport = (doc, grid) => {
+const emptyReportMarker = (doc, grid) => {
   const empty = text => /^no\s+(?:data|records|attendance)(?:\s+(?:found|available))?[.!]?$/i.test(text.trim());
   // Don't let a separate message override a report with actual class rows.
   if (grid && [...grid.rows].some(r => r.cells.length >= 4 && r.querySelector('td') &&
       !/roll/i.test(r.cells[0].textContent))) return false;
-  if (doc === document) return doc.body.innerText.split(/\r?\n/).some(empty);
-
-  // Detached HTML has no layout or innerText. Reject ambiguous/hidden placeholders.
-  return [...doc.querySelectorAll('td, div, span, p')].some(el =>
+  if (doc === document) {
+    if (!doc.body.innerText.split(/\r?\n/).some(empty)) return null;
+    const nodes = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    while (nodes.nextNode()) {
+      const node = nodes.currentNode;
+      if (empty(node.data) && node.parentElement.getClientRects().length) return node;
+    }
+    return null;
+  }
+  // Keep the actual text node so a previous course's message cannot finish a new lookup.
+  const el = [...doc.querySelectorAll('td, div, span, p, label, strong')].find(el =>
     !el.children.length && empty(el.textContent) &&
     !el.closest('[hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"]'));
+  return el?.firstChild;
 };
 """
 
@@ -368,6 +380,9 @@ const installRecorder = () => {
     const step = window.__oltStep || sessionStorage.getItem('__oltStep');
     if (step !== 'Subject' && step !== 'Section') return;
     try {
+      // A background request after the change must not replace the report request.
+      const url = new URL(entry.url, location.href);
+      if (url.origin !== location.origin || !/attendance|subject|section/i.test(url.pathname + url.search + entry.body)) return;
       const list = JSON.parse(sessionStorage.getItem('__oltRec') || '[]');
       list.push({ ...entry, step });
       sessionStorage.setItem('__oltRec', JSON.stringify(list.slice(-12)));
@@ -389,12 +404,10 @@ const installRecorder = () => {
       const method = (this.getAttribute('method') || this.method || 'GET').toUpperCase();
       save({ kind: 'form', url, method, headers: {}, body: formBody(this) });
     } catch {}
-    window.__oltSubmitting = true;
     return origSubmit.apply(this, arguments);
   };
 
   document.addEventListener('submit', e => {
-    setTimeout(() => { if (!e.defaultPrevented) window.__oltSubmitting = true; }, 0);
     try {
       const f = e.target;
       const s = e.submitter;
@@ -421,8 +434,7 @@ const installRecorder = () => {
       }
       save({ kind: 'fetch', url, method, headers, body });
     } catch {}
-    window.__oltPending++;
-    return origFetch.apply(this, arguments).finally(() => { window.__oltPending--; });
+    return origFetch.apply(this, arguments);
   };
 
   const origOpen = XMLHttpRequest.prototype.open;
@@ -450,11 +462,8 @@ const installRecorder = () => {
         save({ kind: 'xhr', ...this.__oltMeta, body: b });
       }
     } catch {}
-    this.addEventListener('loadend', () => { window.__oltPending--; }, { once: true });
-    window.__oltPending++;
     return origSend.apply(this, arguments);
   };
-  window.__oltPending = 0;
 };
 
 """ + EMPTY_REPORT_JS + r"""
@@ -489,17 +498,25 @@ const cellParts = cell => {
     .filter(Boolean);
 };
 
+const waitFor = reason => ({ wait: true, reason });
 const form = document.querySelector('#attendanceForm');
-if (!form) return { wait: true };
+if (!form) return waitFor('form');
 
+// Background requests can outlive the report. Wait for the actual controls
+// and a fresh table/message, not a page-wide network idle signal.
 const busy = window.Sys?.WebForms?.PageRequestManager?.getInstance()?.get_isInAsyncPostBack();
-if (document.readyState !== 'complete' || busy || window.jQuery?.active ||
-    window.__oltSubmitting || window.__oltPending) return { wait: true };
+const elapsed = Date.now() - (window.__changedAt || 0);
+if (document.readyState === 'loading' || busy || elapsed < 200 ||
+    (window.jQuery?.active && elapsed < 1500)) return waitFor('refresh');
 
 const field = n => form.querySelector(`select[name="Selector.${n}"]`);
 const selected = f => norm(f?.selectedOptions?.[0]?.text);
-const grid = [...document.querySelectorAll('table[id$="GridViewAttendanceMerged"]')]
-  .find(table => table.getClientRects().length);
+const tables = [...document.querySelectorAll('table[id$="GridViewAttendanceMerged"]')];
+const visible = tables.find(table => table.getClientRects().length);
+const empty = emptyReportMarker(document, visible);
+// A responsive layout can hide the original table. Only use it if it is
+// unambiguous and the current report doesn't explicitly say "No Data".
+const grid = visible || (!empty && tables.length === 1 && form.contains(tables[0]) ? tables[0] : null);
 
 const steps = [
   ['Program', field('Program'), program],
@@ -509,7 +526,7 @@ const steps = [
 ];
 
 for (const [label, f, wanted] of steps) {
-  if (!f || f.disabled) return { wait: true };
+  if (!f || f.disabled) return waitFor(label);
   // A partial name match can confuse Term I with Term III or A with a placeholder.
   const opts = [...f.options].filter(o => o.value !== '' && !o.disabled);
   let opt;
@@ -524,20 +541,23 @@ for (const [label, f, wanted] of steps) {
     opt = findOpt(f, wanted);
   }
   if (!opt) {
+    // The previous term's subject options can still be present during a postback.
+    if (elapsed < 2500) return waitFor(label);
     const validOpts = [...f.options].filter(o => o.value !== '');
     if ((label === 'Subject' || label === 'Section') && validOpts.length > 0) {
       return { notStarted: true };
     }
-    return { wait: true };
+    return waitFor(label);
   }
   if (f.selectedIndex === opt.index) continue;
-  installRecorder();
   window.__oltRecording = recordTraffic;
   if (recordTraffic) {
+    installRecorder();
     window.__oltStep = label;
     try { sessionStorage.setItem('__oltStep', label); } catch {}
   }
   window.__oldGrid = grid ? [grid, grid.innerHTML] : null;
+  window.__oldEmpty = empty;
   window.__changedAt = Date.now();
   f.selectedIndex = opt.index;
   f.dispatchEvent(new Event('change', { bubbles: true }));
@@ -545,14 +565,12 @@ for (const [label, f, wanted] of steps) {
 }
 
 const old = window.__oldGrid;
-// Only read a visible, complete message after the requested filters have settled.
-if (window.__changedAt && Date.now() - window.__changedAt < 200) return { wait: true };
-if (hasEmptyReport(document, grid)) {
+if (empty && empty !== window.__oldEmpty) {
   return { notStarted: true, subjectValue: field('Subject').value, sectionValue: field('Section').value };
 }
-if (!grid || grid.rows.length < 2) return { wait: true };
+if (!grid || grid.rows.length < 2) return waitFor(empty ? 'previous_message' : 'table');
 
-if (old && old[0] === grid && old[1] === grid.innerHTML) return { wait: true };
+if (old && old[0] === grid && old[1] === grid.innerHTML) return waitFor('previous_table');
 
 const rawRows = [...grid.rows];
 const rows = rawRows.map(r => [...r.cells].map(c => norm(c.textContent)));
@@ -560,15 +578,15 @@ const rowIdx = rows.findIndex(r => r[0] === roll);
 if (rowIdx === -1) {
   if (rows.some(r => /roll/i.test(r[0]) && /total/i.test(r.at(-1))) &&
       rows.some(r => /^\d+$/.test(r[0]))) return { unmatched: true };
-  return { wait: true };
+  return waitFor('student_row');
 }
 const row = rows[rowIdx];
 
 const hdrIdx = rows.findIndex(r => r.length === row.length && /roll/i.test(r[0]));
-if (hdrIdx === -1) return { wait: true };
+if (hdrIdx === -1) return waitFor('header');
 const headers = rows[hdrIdx];
 if (!/attended/i.test(headers[headers.length - 2]) || !/total/i.test(headers[headers.length - 1])) {
-  return { wait: true };
+  return waitFor('totals');
 }
 
 const headerParts = [...rawRows[hdrIdx].cells].map(cellParts);
@@ -643,7 +661,7 @@ PARALLEL_REPLAY_FN = r"""async ({ subjects, section, roll, firstSubjVal, firstSe
       // A subject-only response can be an intermediate form with no section.
       // Fall back to the live page unless both requested filters are confirmed.
       if (clean(selectedText(subjSel)) === clean(wantedSubj) &&
-          clean(selectedText(secSel)) === clean(section) && hasEmptyReport(doc, grid)) {
+          clean(selectedText(secSel)) === clean(section) && emptyReportMarker(doc, grid)) {
         return { notStarted: true };
       }
       if (!grid || grid.rows.length < 2) return null;
@@ -894,6 +912,7 @@ def run_step(
     timeout: float = SUBJECT_TIMEOUT,
 ):
     deadline = time.monotonic() + timeout
+    reason = "page"
 
     while time.monotonic() < deadline:
         try:
@@ -902,6 +921,7 @@ def run_step(
                 timeout=4,
             )
         except (ContextLostError, TimeoutError):
+            reason = "navigation"
             time.sleep(0.06)
             continue
 
@@ -913,11 +933,12 @@ def run_step(
                 continue
             if res.get("notStarted") or res.get("unmatched") or "row" in res:
                 return res
+            reason = res.get("reason", "refresh")
             time.sleep(0.08 if res.get("changed") else 0.04)
         else:
             time.sleep(0.05)
 
-    return {"timedOut": True}
+    return {"timedOut": True, "reason": reason}
 
 
 def fetch_parallel(
@@ -943,7 +964,7 @@ def fetch_parallel(
             expression=f"({PARALLEL_REPLAY_FN})({payload})",
             awaitPromise=True,
             returnByValue=True,
-            _timeout=18,
+            _timeout=PARALLEL_TIMEOUT,
         )
         if res.get("exceptionDetails"):
             desc = (
@@ -1026,6 +1047,15 @@ def format_report(report: dict) -> dict:
 # ============================================================
 # CORE SCRAPER
 # ============================================================
+def open_attendance(page, *, recovery=False):
+    page.get(ATTENDANCE_URL, retry=0 if recovery else 1, timeout=REOPEN_TIMEOUT if recovery else 20)
+    wait_portal(page)
+    try:
+        page.run_js("sessionStorage.removeItem('__oltRec'); sessionStorage.removeItem('__oltStep');", timeout=3)
+    except (ContextLostError, TimeoutError):
+        pass
+
+
 def scrape_olt(username: str, password: str, section: str, term: str, state: dict, elective: Elective | None = None) -> dict:
     resolved_term = term if term in TERMS else "Term-II"
     subjects = TERMS[resolved_term]
@@ -1041,28 +1071,53 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
         t_login = time.monotonic()
 
         state["stage"] = "nav"
-        page.get(ATTENDANCE_URL, retry=1, timeout=20)
-        wait_portal(page)
-        try:
-            page.run_js("sessionStorage.removeItem('__oltRec'); sessionStorage.removeItem('__oltStep');", timeout=3)
-        except Exception:
-            pass
+        open_attendance(page)
         t_nav = time.monotonic()
+        deadline = t0 + REPORT_DEADLINE
+        recovered = False
+        results = {}
+
+        def read_subject(subject, group, *, record=False, timeout=SUBJECT_TIMEOUT):
+            nonlocal recovered
+
+            def attempt(limit):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"timedOut": True, "reason": "deadline"}
+                return run_step(page, resolved_term, group, username, subject=subject,
+                                record_traffic=record, timeout=min(limit, remaining))
+
+            raw = attempt(timeout)
+            if not raw.get("timedOut"):
+                return raw
+            reason = raw.get("reason", "unknown")
+            log(f"Report timeout stage={state['stage']} term={resolved_term} subject={subject} wait={reason}")
+            # Reset a stalled form once per fetch, preserving the authenticated tab
+            # and any completed reports. Never repeat the student's login.
+            if recovered or deadline - time.monotonic() < REOPEN_TIMEOUT + SUBJECT_TIMEOUT:
+                return raw
+            recovered = True
+            try:
+                open_attendance(page, recovery=True)
+            except (ContextLostError, TimeoutError):
+                if not results:
+                    raise PortalTimeoutError("Could not reload attendance form")
+                return raw
+            retry = attempt(SUBJECT_TIMEOUT)
+            if retry.get("timedOut") and retry.get("reason") == reason and reason in (
+                "form", "Program", "Term", "navigation", "refresh"
+            ) and not results:
+                raise PortalTimeoutError("Attendance form did not recover")
+            return retry
 
         state["stage"] = "seed"
-        results = {}
         first_subj_val = ""
         first_sec_val = ""
         remaining = []
 
         for idx, subject in enumerate(subjects):
-            raw = run_step(
-                page,
-                resolved_term,
-                clean_section,
-                username,
-                subject=subject,
-                record_traffic=True,
+            raw = read_subject(
+                subject, clean_section, record=True,
                 timeout=FIRST_SUBJECT_TIMEOUT if idx == 0 else SUBJECT_TIMEOUT,
             )
             results[subject] = format_report(raw)
@@ -1076,9 +1131,11 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
         t_seed = time.monotonic()
 
         state["stage"] = "parallel"
-        fast, diag = fetch_parallel(
-            page, remaining, clean_section, username, first_subj_val, first_sec_val
-        )
+        fast, diag = {}, []
+        if remaining and deadline - time.monotonic() >= PARALLEL_TIMEOUT:
+            fast, diag = fetch_parallel(
+                page, remaining, clean_section, username, first_subj_val, first_sec_val
+            )
         t_parallel = time.monotonic()
 
         state["stage"] = "fallback"
@@ -1088,21 +1145,16 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
             if raw is not None:
                 fast_count += 1
             else:
-                raw = run_step(
-                    page, resolved_term, clean_section, username, subject=subject
-                )
+                raw = read_subject(subject, clean_section)
             results[subject] = format_report(raw)
         # The parallel replay uses the regular section. Select the elective
         # separately so its group can differ even for students in Sections A/B.
         if resolved_term == "Term-III":
             state["stage"] = "elective"
             course = ELECTIVES[elective.code]
-            raw = run_step(page, resolved_term, elective.group, username,
-                           subject=course, timeout=FIRST_SUBJECT_TIMEOUT)
+            raw = read_subject(course, elective.group, timeout=FIRST_SUBJECT_TIMEOUT)
             results[course] = format_report(raw)
-        if any(item.get("timedOut") for item in results.values()) and not any(
-            item["total"] for item in results.values()
-        ):
+        if all(item.get("timedOut") for item in results.values()):
             raise PortalTimeoutError("No attendance report completed with records")
         t_done = time.monotonic()
 

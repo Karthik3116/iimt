@@ -178,6 +178,67 @@ class AttendanceTest(unittest.TestCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(json.loads(response.body)['code'], 'OLT_TIMEOUT')
 
+    def test_term_two_reopens_stalled_form_once_without_logging_in_again(self):
+        login = self.use_patch('app.login', return_value=(0, 0))
+        opened = self.use_patch('app.open_attendance')
+        complete = dict(headers=['Roll', 'Name', '1', 'Attended', 'Total'],
+                        row=['student', 'Test', 'P', '1', '1'])
+        subjects = app.TERMS['Term-II']
+        fast = {s: complete for s in subjects[2:]}
+        self.use_patch('app.fetch_parallel', return_value=(fast, []))
+        step = self.use_patch('app.run_step', side_effect=[
+            complete, {'timedOut': True, 'reason': 'previous_table'}, complete,
+        ])
+        result = json.loads(self.fetch().body)
+        self.assertEqual(result['section'], 'A')
+        self.assertEqual(list(result['results']), subjects)
+        self.assertTrue(all(r['attended'] == 1 for r in result['results'].values()))
+        self.assertEqual([c.kwargs['subject'] for c in step.call_args_list], [subjects[0], subjects[1], subjects[1]])
+        self.assertEqual(opened.call_count, 2)
+        opened.assert_called_with(login.call_args.args[0], recovery=True)
+        login.assert_called_once()
+
+    def test_term_two_preserves_partial_reports_even_if_no_marks_are_published(self):
+        self.use_patch('app.login', return_value=(0, 0))
+        self.use_patch('app.wait_portal')
+        subjects = app.TERMS['Term-II']
+        empty = {'notStarted': True, 'subjectValue': 'ethics', 'sectionValue': 'A'}
+        late = {'timedOut': True, 'reason': 'table'}
+        self.use_patch('app.fetch_parallel', return_value=({s: empty for s in subjects[2:]}, []))
+        step = self.use_patch('app.run_step', side_effect=[empty, late, late])
+        response = self.fetch()
+        self.assertEqual(response.status_code, 200)
+        results = json.loads(response.body)['results']
+        self.assertEqual(step.call_count, 3)
+        self.assertEqual(sum(bool(r.get('timedOut')) for r in results.values()), 1)
+        self.assertFalse(results[subjects[1]]['notStarted'])
+        self.assertTrue(results[subjects[0]]['notStarted'])
+        self.assertNotIn('reason', results[subjects[1]])
+
+    def test_term_two_stalled_login_session_stops_after_one_form_retry(self):
+        login = self.use_patch('app.login', return_value=(0, 0))
+        self.use_patch('app.wait_portal')
+        step = self.use_patch('app.run_step', return_value={'timedOut': True, 'reason': 'form'})
+        response = self.fetch()
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(json.loads(response.body)['code'], 'OLT_TIMEOUT')
+        self.assertEqual(step.call_count, 2)
+        login.assert_called_once()
+
+    def test_term_two_recovery_timeout_keeps_seven_loaded_reports(self):
+        self.use_patch('app.login', return_value=(0, 0))
+        self.use_patch('app.open_attendance', side_effect=[None, TimeoutError()])
+        hit = dict(headers=['Roll', 'Name', '1', 'Attended', 'Total'],
+                   row=['student', 'Test', 'A', '0', '1'])
+        subjects = app.TERMS['Term-II']
+        self.use_patch('app.fetch_parallel', return_value=({s: hit for s in subjects[1:-1]}, []))
+        self.use_patch('app.run_step', side_effect=[hit, {'timedOut': True, 'reason': 'table'}])
+        response = self.fetch()
+        self.assertEqual(response.status_code, 200)
+        reports = json.loads(response.body)['results']
+        self.assertEqual(sum(r['total'] for r in reports.values()), 7)
+        self.assertTrue(reports[subjects[-1]]['timedOut'])
+
     def test_duplicate_busy_and_bounded_wait(self):
         with self.pool.checkout('student'):
             result = self.fetch('STUDENT')
