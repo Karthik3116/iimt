@@ -3,7 +3,6 @@ import json
 import os
 import re
 import sys
-import threading
 import time
 from urllib.parse import urlsplit
 
@@ -12,6 +11,8 @@ from DrissionPage.errors import ContextLostError
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+
+from browser_pool import BrowserBusy, BrowserPool, LOGIN_FORM
 
 # ============================================================
 # CONFIGURATION
@@ -57,18 +58,13 @@ BLOCKED_RESOURCE_PATTERNS = [
     "*.mp4", "*.webm", "*.mp3",
 ]
 
-# Cloudflare edge tokens contain zero student identity; keeping them prevents
-# repeated 10-15s Cloudflare JS challenges on Render's 0.1 vCPU.
-CF_COOKIE_NAMES = {"cf_clearance", "__cf_bm", "_cfuvid"}
-
 CLOUDFLARE_WAIT = 15
 FIRST_SUBJECT_TIMEOUT = 22
 SUBJECT_TIMEOUT = 10
-BROWSER_IDLE_TTL = 3600  # keep warm for 1 hour to avoid 15s cold launches
-
-browser_lock = threading.Lock()
-_warm_page = None
-_last_used = 0.0
+try:
+    MAX_CONCURRENT = int(os.getenv("OLT_MAX_CONCURRENT", "2"))
+except ValueError:
+    MAX_CONCURRENT = 2
 
 
 class FetchRequest(BaseModel):
@@ -91,7 +87,7 @@ def log(msg: str):
 
 
 # ============================================================
-# WARM BROWSER POOL (SINGLE ISOLATED INSTANCE)
+# WARM CHROMIUM AND DISPOSABLE STUDENT CONTEXTS
 # ============================================================
 def launch_browser():
     opts = ChromiumOptions()
@@ -115,6 +111,15 @@ def launch_browser():
         opts.set_argument("--disable-software-rasterizer")
 
     page = ChromiumPage(opts)
+    try:
+        configure_page(page)
+        return page
+    except Exception:
+        page.quit()
+        raise
+
+
+def configure_page(page):
     page.set.timeouts(base=10, page_load=20, script=8)
     page.set.load_mode.eager()
 
@@ -134,115 +139,24 @@ def launch_browser():
     except Exception:
         pass
 
-    return page
+
+def preload_login(page):
+    page.get(LOGIN_URL, retry=0, timeout=15)
+    wait_portal(page, wait=10)
+    if not page.run_js(LOGIN_FORM, timeout=3):
+        raise RuntimeError("Login form unavailable")
 
 
-def close_browser():
-    global _warm_page
-    page = _warm_page
-    _warm_page = None
-    if page is not None:
-        try:
-            page.quit()
-        except Exception:
-            pass
-
-
-def clear_olt_session(page, clear_all_cookies: bool = False):
-    """Wipe all OLT auth cookies & browser storage while preserving Cloudflare clearance."""
-    if clear_all_cookies:
-        try:
-            page.run_cdp("Network.clearBrowserCookies")
-        except Exception:
-            pass
-    else:
-        try:
-            cookies = page.run_cdp("Network.getCookies", urls=[BASE_URL]).get("cookies", [])
-            for c in cookies:
-                name = c.get("name", "")
-                if name and name not in CF_COOKIE_NAMES:
-                    page.run_cdp(
-                        "Network.deleteCookies",
-                        name=name,
-                        domain=c.get("domain", ""),
-                        path=c.get("path", "/"),
-                    )
-        except Exception:
-            try:
-                page.run_cdp("Network.clearBrowserCookies")
-            except Exception:
-                pass
-
-    try:
-        page.run_cdp(
-            "Storage.clearDataForOrigin",
-            origin=BASE_URL,
-            storageTypes="local_storage,session_storage,indexeddb,websql,cache_storage",
-        )
-    except Exception:
-        pass
-
-
-def get_warm_browser():
-    global _warm_page, _last_used
-    if _warm_page is not None:
-        try:
-            if _warm_page.run_js("return 1;", timeout=3) == 1:
-                _last_used = time.monotonic()
-                return _warm_page
-        except Exception:
-            close_browser()
-
-    _warm_page = launch_browser()
-    _last_used = time.monotonic()
-    return _warm_page
-
-
-def _warmup_worker():
-    if browser_lock.acquire(blocking=False):
-        try:
-            t0 = time.monotonic()
-            page = get_warm_browser()
-            t_chrome = time.monotonic()
-            try:
-                page.get(LOGIN_URL, retry=1, timeout=20)
-                wait_portal(page, wait=12)
-                clear_olt_session(page)
-            except Exception:
-                pass
-            log(
-                f"Warm Chromium ready in {time.monotonic() - t0:.2f}s "
-                f"(launch={t_chrome - t0:.2f}s, cf_warm={time.monotonic() - t_chrome:.2f}s)"
-            )
-        except Exception as err:
-            log(f"Warm Chromium preload skipped ({type(err).__name__})")
-        finally:
-            browser_lock.release()
-
-
-def _idle_reaper():
-    while True:
-        time.sleep(120)
-        if _warm_page is None:
-            continue
-        if time.monotonic() - _last_used < BROWSER_IDLE_TTL:
-            continue
-        if browser_lock.acquire(blocking=False):
-            try:
-                if _warm_page is not None and time.monotonic() - _last_used >= BROWSER_IDLE_TTL:
-                    close_browser()
-                    log("Closed idle Chromium to free memory")
-            finally:
-                browser_lock.release()
+pool = BrowserPool(launch_browser, configure_page, preload_login, log, MAX_CONCURRENT)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    threading.Thread(target=_warmup_worker, daemon=True).start()
-    threading.Thread(target=_idle_reaper, daemon=True).start()
-    yield
-    with browser_lock:
-        close_browser()
+    pool.start()
+    try:
+        yield
+    finally:
+        pool.stop()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -336,9 +250,10 @@ return 'waiting';
 """
 
 
-def login(page, username: str, password: str) -> tuple[float, float]:
+def login(page, username: str, password: str, warm: bool) -> tuple[float, float]:
     t0 = time.monotonic()
-    page.get(LOGIN_URL, retry=1, timeout=20)
+    if not warm or page.url != LOGIN_URL:
+        page.get(LOGIN_URL, retry=1, timeout=20)
     wait_portal(page)
 
     # Wait briefly for #UserName if eager load returned before DOM settled
@@ -352,11 +267,7 @@ def login(page, username: str, password: str) -> tuple[float, float]:
             continue
 
         if submit_state == "already_signed_in":
-            # Safety guard: never reuse an unexpected existing OLT session
-            clear_olt_session(page, clear_all_cookies=True)
-            page.get(LOGIN_URL, retry=1, timeout=20)
-            wait_portal(page)
-            continue
+            raise RuntimeError("Unexpected signed-in browser context")
         if submit_state != "missing":
             break
         time.sleep(0.06)
@@ -1050,13 +961,10 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
 
     t0 = time.monotonic()
     state["stage"] = "browser"
-    page = get_warm_browser()
-    clear_olt_session(page)
-    t_browser = time.monotonic()
-
-    try:
+    with pool.checkout(username) as (page, warm):
+        t_browser = time.monotonic()
         state["stage"] = "login"
-        t_login_get, t_login_post = login(page, username, password)
+        t_login_get, t_login_post = login(page, username, password, warm)
         del password
         t_login = time.monotonic()
 
@@ -1127,13 +1035,6 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
             "section": clean_section,
             "term": resolved_term,
         }
-    except Exception:
-        if not isinstance(sys.exc_info()[1], ValueError):
-            close_browser()
-        raise
-    finally:
-        if _warm_page is not None:
-            clear_olt_session(_warm_page)
 
 
 # ============================================================
@@ -1141,7 +1042,7 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
 # ============================================================
 @app.api_route("/", methods=["GET", "HEAD"])
 def health():
-    return {"ok": True, "service": RELAY_SERVICE_NAME, "version": 3}
+    return {"ok": True, "service": RELAY_SERVICE_NAME, "version": 3, "browser": pool.status()}
 
 
 @app.post("/api/olt-fetch")
@@ -1152,19 +1053,16 @@ def olt_fetch(payload: FetchRequest, x_relay_secret: str = Header(default="")):
 
     username = payload.username.strip()
 
-    if not browser_lock.acquire(timeout=20):
-        return JSONResponse(
-            status_code=429,
-            content={
-                "code": "SERVER_BUSY",
-                "error": "Attendance service is busy. Please try again shortly.",
-            },
-        )
-
     state = {"stage": "init"}
     try:
         data = scrape_olt(username, payload.password, payload.section, payload.term, state)
         return JSONResponse(status_code=200, content=data)
+    except BrowserBusy:
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": "5"},
+            content={"code": "SERVER_BUSY", "error": "Attendance service is busy. Please try again shortly."},
+        )
     except Exception as err:
         log(f"Attendance request failed at stage={state['stage']} ({type(err).__name__})")
         if isinstance(err, ValueError) and str(err) == "INVALID_CREDS":
@@ -1183,5 +1081,3 @@ def olt_fetch(payload: FetchRequest, x_relay_secret: str = Header(default="")):
             message = "OLT took too long to load. Please try again later or open OLT directly."
 
         return JSONResponse(status_code=502, content={"code": code, "error": message})
-    finally:
-        browser_lock.release()

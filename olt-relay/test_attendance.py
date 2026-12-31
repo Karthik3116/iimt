@@ -1,72 +1,208 @@
+"""Offline regression tests for the DrissionPage attendance relay."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+from threading import Barrier
+import time
 import unittest
-from contextlib import contextmanager
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import app
+from browser_pool import BrowserBusy, BrowserPool
+
+
+class FakeBrowser:
+    def __init__(self):
+        self.browser = self
+        self.contexts = {}
+        self.count = 0
+        self.closed = False
+        self.fail_cleanup = False
+
+    def _run_cdp(self, cmd, **kwargs):
+        if cmd == 'Target.createBrowserContext':
+            self.count += 1
+            self.contexts[self.count] = Mock()
+            return dict(browserContextId=self.count)
+        key = kwargs['browserContextId']
+        if cmd == 'Target.createTarget':
+            return dict(targetId=key)
+        if cmd == 'Target.disposeBrowserContext':
+            if self.fail_cleanup:
+                raise RuntimeError('disconnected')
+            del self.contexts[key]
+            return {}
+        raise AssertionError(cmd)
+
+    def get_tab(self, target):
+        tab = self.contexts[target]
+        tab.run_cdp.return_value = dict(targetInfo=dict(browserContextId=target))
+        tab.run_js.return_value = True
+        tab.url = app.LOGIN_URL
+        return tab
+
+    def run_js(self, *args, **kwargs):
+        return int(not self.closed)
+
+    def quit(self, **kwargs):
+        self.closed = True
+        self.contexts.clear()
 
 
 class AttendanceTest(unittest.TestCase):
     def setUp(self):
-        self.payload = app.FetchRequest(username="test-roll", password="test-only")
-        self.secret = os.getenv("OLT_RELAY_SECRET", "")
+        self.pressure = self.use_patch('browser_pool.memory_pressure', return_value=0.2)
+        self.pool = BrowserPool(FakeBrowser, lambda tab: None, lambda tab: None, lambda msg: None)
+        self.pool.HEARTBEAT = 0.03
+        self.use_patch('app.pool', new=self.pool)
+        self.pool.start()
+        self.addCleanup(self.pool.stop)
+        self.wait(lambda: self.pool.status()['loginPreloaded'])
+        self.root = self.pool.root
 
-    def test_rendered_form_and_attendance(self):
-        # Intercept every browser request. No real login or network calls.
-        logins = []
-        browser_page = app.browser_page
+    def use_patch(self, *args, **kwargs):
+        stub = patch(*args, **kwargs)
+        self.addCleanup(stub.stop)
+        return stub.start()
 
-        def respond(route):
-            req = route.request
-            if req.url == app.LOGIN_URL:
-                if req.method == "POST":
-                    logins.append(req.url)
-                    route.fulfill(body="pageRedirect||")
-                else:
-                    route.fulfill(content_type="text/html", body="""
-                        <form onsubmit="event.preventDefault();
-                          fetch(location.href, {method:'POST'}).then(() => location='/SubjectAttendance')">
-                          <input name="ctl00$Login1$LoginView1$UserName">
-                          <input type="password" name="ctl00$Login1$LoginView1$Password">
-                          <button type="submit">Login</button>
-                        </form>
-                    """)
-            elif req.url == app.ATTENDANCE_URL:
-                route.fulfill(content_type="text/html", body=f"""
-                    <input type="hidden" name="__VIEWSTATE" value="fixture">
-                    <table id="{app.TABLE_ID}">
-                      <tr><th>Roll</th><th>Name</th><th>1<br>01-02-26<br>09:00</th>
-                          <th>Attended</th><th>Total</th></tr>
-                      <tr><td>test-roll</td><td>Student</td><td>P</td><td>1</td><td>1</td></tr>
-                    </table>
-                """)
-            else:
-                route.abort()
+    def wait(self, check):
+        deadline = time.monotonic() + 3
+        while not check():
+            self.assertLess(time.monotonic(), deadline, self.pool.status())
+            time.sleep(0.005)
 
-        @contextmanager
-        def fixture():
-            with browser_page() as page:
-                page.route("**/*", respond)
-                yield page
+    def fetch(self, name='student'):
+        payload = app.FetchRequest(username=name, password='fixture')
+        return app.olt_fetch(payload, os.getenv('OLT_RELAY_SECRET', ''))
 
-        with patch.object(app, "browser_page", fixture), patch.object(app.cf_requests, "Session") as session:
-            first = session.return_value.get.return_value
-            first.status_code, first.url, first.headers, first.text = 200, app.LOGIN_URL, {}, "<html></html>"
-            result = app.olt_fetch(self.payload, self.secret)
-            session.return_value.post.assert_not_called()
-        self.assertEqual(logins, [app.LOGIN_URL])
-        self.assertEqual(result.status_code, 200)
-        records = json.loads(result.body)["results"]
-        self.assertEqual(len(records), len(app.TERMS["Term-II"]))
-        self.assertEqual(records["Business Ethics"]["attended"], 1)
+    def test_parallel_fetches_have_distinct_sessions_and_no_result_cache(self):
+        barrier = Barrier(2)
+        tabs = []
+
+        def login(tab, name, password, warm):
+            tabs.append(tab)
+            tab.owner = name
+            barrier.wait(timeout=2)
+            return 0, 0
+
+        def subject(tab, term, section, name, **kwargs):
+            self.assertEqual(tab.owner, name)
+            return dict(headers=['Roll', 'Name', '1', 'Attended', 'Total'],
+                        row=[name, 'Student', 'P', '1', '1'])
+
+        self.use_patch('app.wait_portal')
+        self.use_patch('app.login', side_effect=login)
+        self.use_patch('app.run_step', side_effect=subject)
+        self.use_patch('app.fetch_parallel', return_value=({}, []))
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            for _ in range(2):
+                for response in executor.map(self.fetch, ['first', 'second']):
+                    self.assertEqual(response.status_code, 200)
+                    records = json.loads(response.body)['results']
+                    self.assertEqual(len(records), len(app.TERMS['Term-II']))
+                    self.assertEqual(records['Business Ethics']['attended'], 1)
+        self.assertEqual(len(set(tabs)), 4)
+        self.wait(lambda: self.pool.status()['loginPreloaded'])
+        self.assertEqual(len(self.root.contexts), 1)
 
     def test_no_second_login_or_error_detail_leak(self):
-        for error, status in [(ValueError("INVALID_CREDS"), 400),
-                              (RuntimeError("CLOUDFLARE_BLOCK:detail"), 502),
-                              (RuntimeError("private detail"), 502)]:
-            with patch.object(app, "scrape_olt_curl", side_effect=error), patch.object(app, "scrape_olt_browser") as browser:
-                result = app.olt_fetch(self.payload, self.secret)
-                self.assertEqual(result.status_code, status)
-                self.assertNotIn(b"detail", result.body)
-                browser.assert_not_called()
+        for error, status in [(ValueError('INVALID_CREDS'), 400),
+                              (RuntimeError('CLOUDFLARE_BLOCK:detail'), 502),
+                              (RuntimeError('private detail'), 502)]:
+            with patch.object(app, 'login', side_effect=error) as login:
+                response = self.fetch()
+                self.assertEqual(response.status_code, status)
+                self.assertNotIn(b'detail', response.body)
+                login.assert_called_once()
+                self.assertEqual(self.pool.status()['active'], 0)
+
+    def test_duplicate_busy_and_bounded_wait(self):
+        with self.pool.checkout('student'):
+            result = self.fetch('STUDENT')
+            self.assertEqual(result.status_code, 429)
+            self.assertEqual(json.loads(result.body)['code'], 'SERVER_BUSY')
+            with self.pool.checkout('second'):
+                with self.assertRaises(BrowserBusy):
+                    with self.pool.checkout('third', timeout=0.02):
+                        self.fail('third browser admitted')
+            self.assertEqual(self.pool.status()['queued'], 0)
+
+    def test_queue_advances_on_release(self):
+        def queued():
+            with self.pool.checkout('third') as (tab, _):
+                return tab
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with self.pool.checkout('first'):
+                with self.pool.checkout('second') as (tab, _):
+                    result = executor.submit(queued)
+                    self.wait(lambda: self.pool.status()['queued'] == 1)
+                self.assertIsNot(result.result(timeout=2), tab)
+
+    def test_high_memory_reduces_capacity(self):
+        self.pressure.return_value = 0.76
+        self.assertEqual(self.pool.status()['capacity'], 1)
+        with self.pool.checkout('first'):
+            with self.assertRaises(BrowserBusy):
+                with self.pool.checkout('second', timeout=0.02):
+                    self.fail('second browser admitted')
+
+    def test_memory_recycle_runs_after_requests_finish(self):
+        with self.pool.checkout('student'):
+            self.pool.born -= 130
+            self.pressure.return_value = 0.89
+            self.wait(lambda: self.pool.status()['recycling'])
+            self.assertFalse(self.root.closed)
+            self.pressure.return_value = 0.25
+        self.wait(lambda: self.root.closed and self.pool.status()['loginPreloaded'])
+
+    def test_expired_form_replaced_without_quitting_chromium(self):
+        with self.pool.condition:
+            context, tab, created = self.pool.spare
+            self.pool.spare = context, tab, created - self.pool.FORM_TTL
+            self.pool.condition.notify_all()
+        self.wait(lambda: context not in self.root.contexts and self.pool.status()['loginPreloaded'])
+        self.assertIs(self.pool.root, self.root)
+        self.assertEqual(len(self.root.contexts), 1)
+
+    def test_preload_failure_still_allows_a_fresh_fetch(self):
+        self.pool.preload = Mock(side_effect=TimeoutError())
+        with self.pool.checkout('first'):
+            pass
+        self.wait(lambda: self.pool.retry_at > 0 and not self.pool.preparing)
+        self.assertFalse(self.root.contexts)
+        with self.pool.checkout('second') as (_, warm):
+            self.assertFalse(warm)
+
+    def test_unexpected_signed_in_context_never_submits_credentials(self):
+        page = Mock(url=app.LOGIN_URL, title='Login')
+        page.run_js.return_value = 'already_signed_in'
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected signed-in'):
+            app.login(page, 'test-roll', 'fixture', True)
+        page.run_js.assert_called_once()
+
+    def test_recycle_waits_for_active_sessions(self):
+        self.pool.MAX_USES = 1
+        with self.pool.checkout('student'):
+            with self.pool.checkout('other'):
+                pass
+            self.assertTrue(self.pool.status()['recycling'])
+            self.assertFalse(self.root.closed)
+        self.wait(lambda: self.root.closed and self.pool.status()['loginPreloaded'])
+        self.assertIsNot(self.root, self.pool.root)
+
+    def test_failed_disposal_replaces_browser(self):
+        self.root.fail_cleanup = True
+        with self.pool.checkout('student'):
+            pass
+        self.wait(lambda: self.root.closed and self.pool.status()['loginPreloaded'])
+
+    def test_dead_browser_is_replaced_without_attendance_request(self):
+        self.root.closed = True
+        self.wait(lambda: self.pool.root is not self.root and self.pool.status()['loginPreloaded'])
+
+    def test_only_warm_login_skips_navigation(self):
+        for warm in (True, False):
+            tab = Mock(url=app.LOGIN_URL, title='Login')
+            tab.run_js.side_effect = ['submitted', 'signed_in']
+            app.login(tab, 'test-roll', 'fixture', warm)
+            self.assertEqual(tab.get.call_count, int(not warm))

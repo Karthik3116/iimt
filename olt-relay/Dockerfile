@@ -16,7 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 RUN useradd -m -u 1000 appuser
 
-COPY --chown=appuser:appuser app.py .
+COPY --chown=appuser:appuser app.py browser_pool.py .
 
 USER appuser
 ENV HOME=/home/appuser \
