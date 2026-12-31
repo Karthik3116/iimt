@@ -13,6 +13,7 @@ import { TodoModal, TodoSummaryBar } from './TodoWidgets';
 import AdminPortal from './Admin';
 import AttendanceTab from './AttendanceTab';
 import MessMenu from './MessMenu';
+import { createMenuSource } from './menuSource';
 import { getInjectedStyles } from './injectedStyles';
 import {
   SECTIONS,
@@ -383,6 +384,21 @@ function StudentPortal() {
   useEffect(() => {
     if (user) fetchTimetable(section);
   }, [section, user]);
+
+  // Warm the private menu alongside the timetable. Discard it with this login.
+  const menuSource = React.useMemo(() => user && createMenuSource(signal =>
+    axios.get(`${API_BASE_URL}/api/mess-menu`, {
+      headers: { Authorization: 'Bearer ' + localStorage.getItem('iimt_token') },
+      signal,
+      timeout: 30000
+    }).then(response => response.data)
+  ), [user]);
+
+  useEffect(() => {
+    if (!menuSource) return;
+    menuSource.refresh();
+    return menuSource.cancel;
+  }, [menuSource]);
 
   useEffect(() => {
     const handleVisibilityChange = () => {
@@ -1741,7 +1757,7 @@ function StudentPortal() {
         </aside>
 
         <main className="main-content">
-          {activeTab === 'mess' && <MessMenu />}
+          {activeTab === 'mess' && <MessMenu source={menuSource} />}
           {activeTab !== 'mess' && loading && (
             <div className="satisfying-loader-container">
               <div className="dot-wave">

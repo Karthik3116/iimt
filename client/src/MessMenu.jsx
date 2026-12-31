@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import axios from 'axios';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Calendar,
   ChevronLeft,
@@ -14,7 +13,6 @@ import {
   Sunrise,
   X
 } from 'lucide-react';
-import { API_BASE_URL } from './config';
 import './messMenu.css';
 
 const sheet =
@@ -47,14 +45,11 @@ const getActiveMealKey = () => {
   return 'dinner';
 };
 
-export default function MessMenu() {
-  const [menu, setMenu] = useState(null);
+export default function MessMenu({ source }) {
+  const { menu, loading, failed } = useSyncExternalStore(source.subscribe, source.snapshot);
   const [chosen, setChosen] = useState('');
   const [activeMeal, setActiveMeal] = useState(() => getActiveMealKey());
   const [query, setQuery] = useState('');
-  const [failed, setFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  const [loading, setLoading] = useState(true);
   const [today, setToday] = useState(campusDate);
 
   const stripRef = useRef(null);
@@ -62,45 +57,23 @@ export default function MessMenu() {
 
   useEffect(() => {
     const checkDate = () => {
+      if (document.hidden) return;
       const now = campusDate();
+      source.refresh(now !== today);
       if (now !== today) {
         setToday(now);
         setChosen('');
         setActiveMeal(getActiveMealKey());
-        setAttempt(n => n + 1);
       }
     };
+    checkDate();
     const timer = setInterval(checkDate, 60000);
     document.addEventListener('visibilitychange', checkDate);
     return () => {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', checkDate);
     };
-  }, [today]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    axios
-      .get(`${API_BASE_URL}/api/mess-menu`, {
-        headers: { Authorization: 'Bearer ' + localStorage.getItem('iimt_token') },
-        signal: controller.signal,
-        timeout: 30000
-      })
-      .then(({ data }) => {
-        if (!Array.isArray(data?.days)) throw new Error('Missing menu');
-        if (!controller.signal.aborted) {
-          setMenu(data);
-          setFailed(false);
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setFailed(true);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [attempt]);
+  }, [today, source]);
 
   const days = menu?.days || [];
   const current = days.find(day => day.date === today);
@@ -189,10 +162,7 @@ export default function MessMenu() {
             className="mess-icon-btn"
             disabled={loading}
             aria-label="Refresh menu"
-            onClick={() => {
-              setLoading(true);
-              setAttempt(n => n + 1);
-            }}
+            onClick={() => source.refresh(true)}
           >
             <RefreshCw size={17} className={loading ? 'mess-spin' : ''} />
           </button>
@@ -200,7 +170,7 @@ export default function MessMenu() {
       </header>
 
       {/* Banners */}
-      {loading && (
+      {loading && !menu && (
         <p className="mess-banner" role="status">
           Checking the menu…
         </p>
