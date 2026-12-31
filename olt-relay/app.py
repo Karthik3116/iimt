@@ -42,6 +42,22 @@ TERMS = {
         "Operations Research for Managers",
         "The Entrepreneurial Manager",
     ],
+    "Term-III": [
+        "Strategy",
+        "Human Resources Management",
+        "Indian Economy and Policy",
+        "Legal Aspects of Business",
+        "Management Accounting",
+        "Operations Management",
+        "Research for Marketing Decisions",
+    ],
+}
+
+ELECTIVES = {
+    "FMII": "Financial Markets, Institutions, and Instruments",
+    "MLC": "Managerial Computing",
+    "MGA": "Marketing Analytics",
+    "SCP": "Supply Chain Planning",
 }
 
 CHALLENGES = (
@@ -67,11 +83,17 @@ except ValueError:
     MAX_CONCURRENT = 2
 
 
+class Elective(BaseModel):
+    code: str
+    group: str
+
+
 class FetchRequest(BaseModel):
     username: str
     password: str
     section: str = "A"
     term: str = "Term-II"
+    elective: Elective | None = None
 
 
 class CloudflareBlockError(RuntimeError):
@@ -462,7 +484,19 @@ const steps = [
 
 for (const [label, f, wanted] of steps) {
   if (!f || f.disabled) return { wait: true };
-  const opt = findOpt(f, wanted);
+  // A partial name match can confuse Term I with Term III or A with a placeholder.
+  const opts = [...f.options].filter(o => o.value !== '' && !o.disabled);
+  let opt;
+  if (label === 'Term') {
+    const number = {'Term-I': '1', 'Term-II': '2', 'Term-III': '3'}[wanted];
+    opt = opts.find(o => [clean(wanted), 'term'+number].includes(clean(o.text))) ||
+          opts.find(o => clean(o.value) === clean(wanted));
+  } else if (label === 'Section') {
+    const matches = v => clean(v).replace(/^(section|sec|group|grp)/, '') === clean(wanted);
+    opt = opts.find(o => matches(o.text)) || opts.find(o => matches(o.value));
+  } else {
+    opt = findOpt(f, wanted);
+  }
   if (!opt) {
     const validOpts = [...f.options].filter(o => o.value !== '');
     if ((label === 'Subject' || label === 'Section') && validOpts.length > 0) {
@@ -470,7 +504,7 @@ for (const [label, f, wanted] of steps) {
     }
     return { wait: true };
   }
-  if (namesMatch(selected(f), wanted)) continue;
+  if (f.selectedIndex === opt.index) continue;
   if (recordTraffic) {
     installRecorder();
     window.__oltStep = label;
@@ -954,7 +988,7 @@ def format_report(report: dict) -> dict:
 # ============================================================
 # CORE SCRAPER
 # ============================================================
-def scrape_olt(username: str, password: str, section: str, term: str, state: dict) -> dict:
+def scrape_olt(username: str, password: str, section: str, term: str, state: dict, elective: Elective | None = None) -> dict:
     resolved_term = term if term in TERMS else "Term-II"
     subjects = TERMS[resolved_term]
     clean_section = str(section or "A").strip().upper()
@@ -1018,6 +1052,14 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
                     page, resolved_term, clean_section, username, subject=subject
                 )
             results[subject] = format_report(raw)
+        # The parallel replay uses the regular section. Select the elective
+        # separately so its group can differ even for students in Sections A/B.
+        if resolved_term == "Term-III":
+            state["stage"] = "elective"
+            course = ELECTIVES[elective.code]
+            raw = run_step(page, resolved_term, elective.group, username,
+                           subject=course, timeout=FIRST_SUBJECT_TIMEOUT)
+            results[course] = format_report(raw)
         t_done = time.monotonic()
 
         diag_note = f", diag={';'.join(dict.fromkeys(diag))}" if diag else ""
@@ -1034,6 +1076,8 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
             "results": results,
             "section": clean_section,
             "term": resolved_term,
+            **({"elective": {"code": elective.code, "group": elective.group}}
+               if resolved_term == "Term-III" else {}),
         }
 
 
@@ -1051,11 +1095,17 @@ def olt_fetch(payload: FetchRequest, x_relay_secret: str = Header(default="")):
     if expected and x_relay_secret != expected:
         raise HTTPException(status_code=401, detail="Unauthorized relay call")
 
+    if payload.term == "Term-III" and (
+        not payload.elective or payload.elective.code not in ELECTIVES or payload.elective.group not in ("A", "B")
+    ):
+        return JSONResponse(status_code=400, content={
+            "code": "ELECTIVE_REQUIRED", "error": "Choose an elective and group for Term III."
+        })
     username = payload.username.strip()
 
     state = {"stage": "init"}
     try:
-        data = scrape_olt(username, payload.password, payload.section, payload.term, state)
+        data = scrape_olt(username, payload.password, payload.section, payload.term, state, payload.elective)
         return JSONResponse(status_code=200, content=data)
     except BrowserBusy:
         return JSONResponse(

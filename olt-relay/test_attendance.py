@@ -116,6 +116,28 @@ class AttendanceTest(unittest.TestCase):
                 login.assert_called_once()
                 self.assertEqual(self.pool.status()['active'], 0)
 
+    def test_term_three_fetch_uses_course_group_instead_of_regular_section(self):
+        self.use_patch('app.login', return_value=(0, 0))
+        self.use_patch('app.wait_portal')
+        step = self.use_patch('app.run_step', return_value={'notStarted': True})
+        for code, title in app.ELECTIVES.items():
+            for group in ('A', 'B'):
+                step.reset_mock()
+                payload = app.FetchRequest(username='student', password='fixture', section='G',
+                                           term='Term-III', elective={'code': code, 'group': group})
+                result = json.loads(app.olt_fetch(payload, os.getenv('OLT_RELAY_SECRET', '')).body)
+                self.assertEqual(list(result['results']), app.TERMS['Term-III'] + [title])
+                self.assertEqual([c.args[2] for c in step.call_args_list], ['G'] * 7 + [group])
+                self.assertEqual(result['elective'], {'code': code, 'group': group})
+
+    def test_term_three_rejects_missing_or_invalid_choice_before_login(self):
+        login = self.use_patch('app.login')
+        for choice in [None, {'code': 'STR', 'group': 'A'}, {'code': 'MLC', 'group': 'G'}]:
+            payload = app.FetchRequest(username='student', password='fixture', term='Term-III', elective=choice)
+            response = app.olt_fetch(payload, os.getenv('OLT_RELAY_SECRET', ''))
+            self.assertEqual(json.loads(response.body)['code'], 'ELECTIVE_REQUIRED')
+        login.assert_not_called()
+
     def test_duplicate_busy_and_bounded_wait(self):
         with self.pool.checkout('student'):
             result = self.fetch('STUDENT')

@@ -24,7 +24,7 @@ React app ── /api/backend on Vercel ── selects an API
     │
     └── Axios requests directly to the selected Node API
            ├── MongoDB                 users, to-dos, analytics, routing
-           ├── Google Apps Script      Excel timetable → ExcelJS → cache
+           ├── Google Drive            Term III timetable and mess menu → ExcelJS → separate caches
            ├── McGraw Hill Connect     assignments and scheduled checks
            ├── Brevo                   email notifications
            └── selected Docker relay   Chromium → OLT → attendance JSON
@@ -61,7 +61,7 @@ React app ── /api/backend on Vercel ── selects an API
 
 1. `POST /api/auth/google` exchanges a Google credential for the app session. The client uses a Bearer JWT for protected API calls.
 2. `POST /api/user/olt-credentials` stores the OLT username and an encrypted password on the MongoDB user. The password encryption key depends on `JWT_SECRET`.
-3. `AttendanceTab.jsx` invokes `fetchAttendance` in `App.jsx`. It posts the selected term to `/api/attendance/fetch` on the active Node server. The backend loads the user's saved section and credentials.
+3. `AttendanceTab.jsx` invokes `fetchAttendance` in `App.jsx`. It posts the selected term and section to `/api/attendance/fetch`. For Term III, the backend loads the student's elective and group from MongoDB, saved through `POST /api/user/elective`. The relay uses the regular section for seven core courses and the separate elective group for one additional course. Deploy both Docker relays before the Node APIs, then the client.
 4. `fetchOltAttendance` in `server/index.js` calls `oltRelay.fetchAttendance`. Node sends `username`, `password`, `section` and `term` over HTTPS to the selected Docker service at `POST /api/olt-fetch`. The server supplies `x-relay-secret`. No relay secret belongs in browser code.
 5. FastAPI checks the shared secret when configured, acquires a browser lock, starts Chromium, signs into OLT and loads the subject attendance page. It tries the subjects in parallel and processes missing reports individually. It closes the browser when finished.
 6. The response has `success`, `section`, `term` and `results` keyed by subject. Each subject includes `classes`, `attended`, `total`, `percentage` and optionally `notStarted`. The UI computes the overall percentage from summed counts.

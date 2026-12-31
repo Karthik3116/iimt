@@ -13,6 +13,8 @@ import { TodoModal, TodoSummaryBar } from './TodoWidgets';
 import AdminPortal from './Admin';
 import AttendanceTab from './AttendanceTab';
 import MessMenu from './MessMenu';
+import ElectivePicker, { ElectiveButton } from './ElectivePicker';
+import { scheduledDay, courseSummary } from './termThree';
 import { createMenuSource } from './menuSource';
 import { getInjectedStyles } from './injectedStyles';
 import {
@@ -52,14 +54,18 @@ function StudentPortal() {
     return stored && SECTIONS.includes(stored) ? stored : 'A';
   });
 
-  const [term, setTerm] = useState(() => {
-    const stored = localStorage.getItem('iimt_term');
-    return stored && ['Term-I', 'Term-II'].includes(stored) ? stored : 'Term-II';
-  });
+  const [term, setTerm] = useState('Term-III');
+  const [elective, setElective] = useState(null);
+  const [electives, setElectives] = useState([]);
+  const [electivePrompt, setElectivePrompt] = useState(null);
+  const [profileReady, setProfileReady] = useState(false);
+  const timetableRequest = useRef(0);
+  const attendanceRequest = useRef(0);
 
   const [cache, setCache] = useState({});
   const [scheduleData, setScheduleData] = useState([]);
-  const [summaryData, setSummaryData] = useState({ headers: [], rows: [] });
+  const [summarySource, setSummarySource] = useState(null);
+  const summaryData = courseSummary(summarySource, electives, elective);
 
   const [selectedDate, setSelectedDate] = useState('');
   const [minDate, setMinDate] = useState('');
@@ -152,7 +158,7 @@ function StudentPortal() {
 
   // Persistent 5-Day OLT setup popup
   useEffect(() => {
-    if (user && hasOltCreds === false) {
+    if (user && hasOltCreds === false && !electivePrompt) {
       const dismissed = sessionStorage.getItem('olt_popup_dismissed');
       if (!dismissed) {
         const timer = setTimeout(() => {
@@ -162,7 +168,7 @@ function StudentPortal() {
         return () => clearTimeout(timer);
       }
     }
-  }, [user, hasOltCreds]);
+  }, [user, hasOltCreds, electivePrompt]);
 
   // Feature Banner 5-Day Logic
   useEffect(() => {
@@ -243,7 +249,15 @@ function StudentPortal() {
       const res = await axios.get(`${API_BASE_URL}/api/user/me`, { headers: { Authorization: `Bearer ${token}` } });
       if (request !== profileRequest.current) return;
       const savedSection = res.data?.user?.defaultSection;
-      const savedTerm = res.data?.user?.defaultTerm;
+      const profile = res.data.user;
+      const savedTerm = profile.termPreferenceFor === 'Term-III' ? profile.defaultTerm : 'Term-III';
+      const courses = res.data.electives || [];
+      const choice = profile.elective;
+      const valid = courses.some(c => c.code === choice?.code) && ['A', 'B'].includes(choice.group);
+      setElectives(courses);
+      setElective(valid ? choice : null);
+      if (!valid && courses.length) setElectivePrompt({ initial: true });
+      setProfileReady(true);
       
       const linked = res.data?.user?.hasOltCreds;
       if (typeof linked === 'boolean') setHasOltCreds(linked);
@@ -252,9 +266,8 @@ function StudentPortal() {
         setSection(savedSection);
         localStorage.setItem(SECTION_STORAGE_KEY, savedSection);
       }
-      if (savedTerm && ['Term-I', 'Term-II'].includes(savedTerm)) {
+      if (['Term-I', 'Term-II', 'Term-III'].includes(savedTerm)) {
         setTerm(savedTerm);
-        localStorage.setItem('iimt_term', savedTerm);
       }
     } catch {
       if (request === profileRequest.current) setOltCheckFailed(true);
@@ -279,7 +292,7 @@ function StudentPortal() {
     localStorage.setItem(SECTION_STORAGE_KEY, section);
     setSettingsSectionDraft(section);
 
-    if (user) {
+    if (user && profileReady) {
       const token = localStorage.getItem('iimt_token');
       axios.post(
         `${API_BASE_URL}/api/user/section`,
@@ -287,22 +300,19 @@ function StudentPortal() {
         { headers: { Authorization: `Bearer ${token}` } }
       ).catch(err => console.error("Failed to save section", err));
     }
-  }, [section, user]);
+  }, [section, user, profileReady]);
+
+  const changeTerm = value => {
+    setTerm(value);
+    axios.post(
+      `${API_BASE_URL}/api/user/term`, { term: value },
+      { headers: { Authorization: `Bearer ${localStorage.getItem('iimt_token')}` } }
+    ).catch(err => console.error('Failed to save term', err));
+  };
 
   useEffect(() => {
-    localStorage.setItem('iimt_term', term);
-    
-    if (user) {
-      const token = localStorage.getItem('iimt_token');
-      axios.post(
-        `${API_BASE_URL}/api/user/term`,
-        { term },
-        { headers: { Authorization: `Bearer ${token}` } }
-      ).catch(err => console.error("Failed to save term", err));
-    }
-  }, [term, user]);
-
-  useEffect(() => {
+    attendanceRequest.current++;
+    setIsFetchingAttendance(false);
     if (isFirstSectionRender.current) {
       isFirstSectionRender.current = false;
       return;
@@ -526,13 +536,28 @@ function StudentPortal() {
     setShowCredsForm(false);
     setAttendanceData(null);
     setUser(null);
+    setProfileReady(false);
+    setElective(null);
+    setElectives([]);
+    setElectivePrompt(null);
+    setTerm('Term-III');
+    setScheduleData([]);
+    setSummarySource(null);
+    setSyncMeta({ lastFetchTime: null, nextRefreshTime: null, cacheTTLMs: null });
+    setSelectedDate('');
+    timetableRequest.current++;
+    attendanceRequest.current++;
+    setIsFetchingAttendance(false);
     setTodos({});
 
     localStorage.removeItem('iimt_user');
     localStorage.removeItem('iimt_token');
     
     // Clear timetable caches on logout to ensure fresh data on next login
-    SECTIONS.forEach(s => localStorage.removeItem(`iimt_timetable_cache_${s}`));
+    SECTIONS.forEach(s => {
+      localStorage.removeItem(`iimt_timetable_cache_${s}`);
+      localStorage.removeItem(`iimt_timetable_v3_${s}`);
+    });
 
     setCache({});
   };
@@ -557,7 +582,7 @@ function StudentPortal() {
 
       setMinDate(min);
       setMaxDate(max);
-      setSelectedDate(todayIST);
+      setSelectedDate(todayIST < validDates[0] ? validDates[0] : todayIST);
     } else {
       setMinDate('');
       setMaxDate('');
@@ -570,26 +595,22 @@ function StudentPortal() {
     forceBackendSync = false,
     isBackgroundRefresh = false
   ) => {
-    const localKey = `iimt_timetable_cache_${sec}`;
-    
-    let hasLocalData = !!cache[sec];
-
-    if (!hasLocalData) {
-      const stored = localStorage.getItem(localKey);
-      if (stored) {
-        try {
-          const parsed = JSON.parse(stored);
-          setCache(prev => ({ ...prev, [sec]: parsed }));
-          setScheduleData(parsed.timetable);
-          setSummaryData(parsed.summary);
-          if (parsed.meta) setSyncMeta(parsed.meta);
-          
-          if (!selectedDate) applyDateLogic(parsed.timetable);
-          
-          hasLocalData = true;
-        } catch(e) {
-          localStorage.removeItem(localKey);
-        }
+    const request = ++timetableRequest.current;
+    const localKey = `iimt_timetable_v3_${sec}`;
+    let saved = cache[sec];
+    if (!saved) {
+      try { saved = JSON.parse(localStorage.getItem(localKey)); } catch { localStorage.removeItem(localKey); }
+    }
+    const hasLocalData = !!saved?.summary?.core && Array.isArray(saved.timetable);
+    if (!isBackgroundRefresh) {
+      setError('');
+      if (hasLocalData) {
+        setScheduleData(saved.timetable);
+        setSummarySource(saved.summary);
+        if (saved.electives) setElectives(saved.electives);
+        if (saved.meta) setSyncMeta(saved.meta);
+        if (!selectedDate) applyDateLogic(saved.timetable);
+        setLoading(false);
       }
     }
 
@@ -603,31 +624,34 @@ function StudentPortal() {
     try {
       const token = localStorage.getItem('iimt_token');
       const res = await axios.get(
-        `${API_BASE_URL}/api/timetable/${sec}?force=${forceBackendSync}`,
+        `${API_BASE_URL}/api/timetable/${sec}?term=Term-III&force=${forceBackendSync}`,
         { headers: { Authorization: `Bearer ${token}` } }
       );
 
-      if (!res.data || !res.data.timetable) return;
+      if (request !== timetableRequest.current) return;
+      if (res.data?.term !== 'Term-III' || !res.data?.summary?.core || !Array.isArray(res.data.electives)) throw new Error('Term III timetable unavailable');
+      setElectives(res.data.electives);
 
       const data = res.data.timetable;
       const summary = res.data.summary;
       const meta = res.data.meta;
 
+      setError('');
       if (!hasLocalData || forceBackendSync) {
         applyDateLogic(data);
       }
 
       setScheduleData(data);
-      setSummaryData(summary);
+      setSummarySource(summary);
       if (meta) setSyncMeta(meta);
 
-      const cachePayload = { timetable: data, summary, meta };
+      const cachePayload = { timetable: data, summary, meta, electives: res.data.electives };
       
       setCache(prevCache => ({ ...prevCache, [sec]: cachePayload }));
-      localStorage.setItem(localKey, JSON.stringify(cachePayload));
+      try { localStorage.setItem(localKey, JSON.stringify(cachePayload)); } catch { /* The in-memory copy is available. */ }
 
     } catch (err) {
-      if (shouldShowLoader) {
+      if (!hasLocalData && request === timetableRequest.current) {
         if (err.response?.status === 429) {
           setError('Server busy: Rate limit exceeded. Try again in a few minutes.');
         } else if (err.response?.status !== 401) {
@@ -635,13 +659,22 @@ function StudentPortal() {
         }
       }
     } finally {
-      if (shouldShowLoader) {
+      if (request === timetableRequest.current) {
         setLoading(false);
       }
     }
   };
 
-  const fetchAttendance = async () => {
+  const fetchAttendance = async (choice = elective) => {
+    if (term === 'Term-III' && !choice) {
+      if (!electives.length) {
+        setAttendanceError('Could not load the elective list. Refresh your profile and try again.');
+        return;
+      }
+      setElectivePrompt({ fetch: true });
+      return;
+    }
+    const request = ++attendanceRequest.current;
     trackEvent('button_click', 'fetch_attendance');
 
     setIsFetchingAttendance(true);
@@ -663,7 +696,7 @@ function StudentPortal() {
 
       const res = await axios.post(
         `${API_BASE_URL}/api/attendance/fetch`,
-        { term },
+        { term, section },
         {
           headers: {
             Authorization: `Bearer ${token}`
@@ -671,12 +704,24 @@ function StudentPortal() {
         }
       );
 
+      if (attendanceRequest.current !== request) return;
+      if (term === 'Term-III' && (res.data.term !== term || res.data.elective?.code !== choice.code ||
+          res.data.elective?.group !== choice.group)) {
+        setAttendanceError('Your elective or term has changed. Reload your profile before fetching again.');
+        return;
+      }
       setAttendanceData(res.data.results);
 
       setAttendanceFetchedSection(
         res.data.section || sectionAtFetchTime
       );
     } catch (err) {
+      if (attendanceRequest.current !== request) return;
+      if (err.response?.data?.code === 'ELECTIVE_REQUIRED') {
+        setElective(null);
+        setElectivePrompt({ fetch: true });
+        return;
+      }
       setAttendanceError(
         err.response?.data?.error ||
         'Failed to fetch attendance from OLT.'
@@ -686,8 +731,26 @@ function StudentPortal() {
         setShowCredsForm(true);
       }
     } finally {
+      if (attendanceRequest.current === request) setIsFetchingAttendance(false);
+    }
+  };
+
+  const saveElective = async choice => {
+    const token = localStorage.getItem('iimt_token');
+    const { data } = await axios.post(`${API_BASE_URL}/api/user/elective`, choice, {
+      headers: { Authorization: `Bearer ${token}` }, timeout: 20000
+    });
+    if (token !== localStorage.getItem('iimt_token')) return;
+    if (data.elective?.code !== choice.code || data.elective.group !== choice.group) throw new Error('Invalid preference');
+    setElective(data.elective);
+    setElectivePrompt(null);
+    if (term === 'Term-III') {
+      attendanceRequest.current++;
+      setAttendanceData(null);
+      setAttendanceError('');
       setIsFetchingAttendance(false);
-    
+      setExpandedSubject(null);
+      if (electivePrompt.fetch) fetchAttendance(data.elective);
     }
   };
 
@@ -721,7 +784,10 @@ function StudentPortal() {
     trackEvent('button_click', 'manual_sync_timetable');
 
     setCache({});
-    SECTIONS.forEach(s => localStorage.removeItem(`iimt_timetable_cache_${s}`));
+    SECTIONS.forEach(s => {
+      localStorage.removeItem(`iimt_timetable_cache_${s}`);
+      localStorage.removeItem(`iimt_timetable_v3_${s}`);
+    });
     
     fetchTimetable(section, true, false);
   };
@@ -787,8 +853,10 @@ function StudentPortal() {
     }, 700);
   };
 
-  const currentDayData = scheduleData.find(
-    d => d.isoDate === selectedDate
+  const currentDayData = scheduledDay(scheduleData, selectedDate, elective);
+  const electiveButton = (
+    <ElectiveButton choice={elective} disabled={!electives.length || isFetchingAttendance}
+      onClick={() => setElectivePrompt({})} />
   );
 
   const formatHeaderDate = (isoDate, dayString) => {
@@ -991,7 +1059,7 @@ function StudentPortal() {
                 marginBottom: '2rem'
               }}
             >
-              PGPM Term-II Portal
+              PGPM Term-III Portal
             </p>
 
             <GoogleLogin
@@ -1038,13 +1106,19 @@ function StudentPortal() {
   };
 
   const nextRefreshMins = minutesToNextRefresh();
+  const needsSchedule = activeTab === 'timetable' || activeTab === 'summary';
 
   return (
     <>
       <style>{injectedStyles}</style>
 
+      {electivePrompt && (
+        <ElectivePicker courses={electives} choice={elective} prompt={electivePrompt}
+          onSave={saveElective} onClose={() => setElectivePrompt(null)} />
+      )}
+
       {/* --- LIVE ATTENDANCE POPUP FOR NEW USERS --- */}
-      {showOltPopup && hasOltCreds === false && (
+      {showOltPopup && !electivePrompt && hasOltCreds === false && (
         <div className="modal-overlay">
           <div className="modal-content olt-glow-modal">
             <ClipboardCheck
@@ -1314,6 +1388,7 @@ function StudentPortal() {
               ))}
             </div>
 
+            {electiveButton}
             {settingsStatus && (
               <div className="settings-status-text">
                 {settingsStatus}
@@ -1510,7 +1585,7 @@ function StudentPortal() {
           </div>
 
           <div className="brand-subtitle">
-            PGPM Term-II
+            PGPM Term-III
           </div>
 
           <div
@@ -1758,7 +1833,7 @@ function StudentPortal() {
 
         <main className="main-content">
           {activeTab === 'mess' && <MessMenu source={menuSource} />}
-          {activeTab !== 'mess' && loading && (
+          {needsSchedule && loading && (
             <div className="satisfying-loader-container">
               <div className="dot-wave">
                 <div className="dot"></div>
@@ -1772,7 +1847,7 @@ function StudentPortal() {
             </div>
           )}
 
-          {activeTab !== 'mess' && error && (
+          {needsSchedule && error && (
             <div
               className="empty-state"
               style={{ color: '#eb3223' }}
@@ -1781,7 +1856,7 @@ function StudentPortal() {
             </div>
           )}
 
-          {activeTab !== 'mess' && !loading && !error && (
+          {(activeTab === 'attendance' || (needsSchedule && !loading && !error)) && (
             <>
               {/* --- 5-DAY FEATURE BANNER --- */}
               {showFeatureBanner &&
@@ -1867,12 +1942,13 @@ function StudentPortal() {
                   attendanceError={attendanceError}
                   attendanceFetchedSection={attendanceFetchedSection}
                   isFetchingAttendance={isFetchingAttendance}
-                  fetchAttendance={fetchAttendance}
+                  fetchAttendance={() => fetchAttendance()}
+                  electiveButton={electiveButton}
                   fetchProgress={fetchProgress}
                   expandedSubject={expandedSubject}
                   setExpandedSubject={setExpandedSubject}
                   term={term}
-                  setTerm={setTerm}
+                  setTerm={changeTerm}
                   section={section}
                   setSettingsSectionDraft={setSettingsSectionDraft}
                   setShowSettingsModal={setShowSettingsModal}
@@ -2121,7 +2197,7 @@ function StudentPortal() {
                                       </span>
                                     </div>
 
-                                    <button
+                                    {(!cls.options || elective) && <button
                                       className="add-task-btn"
                                       onClick={() => {
                                         setActiveTodoClass(
@@ -2147,12 +2223,15 @@ function StudentPortal() {
                                       {hasTodos && (
                                         <span className="task-indicator" />
                                       )}
-                                    </button>
+                                    </button>}
                                   </div>
 
                                   <div className="class-details">
                                     <div className="subject-name">
-                                      {cls.subject}
+                                      {cls.options ? (
+                                        <ElectiveButton slot choice={elective} disabled={isFetchingAttendance}
+                                          onClick={() => setElectivePrompt({ slot: cls })} />
+                                      ) : cls.subject}
                                     </div>
 
                                     {cls.prof && (
@@ -2218,6 +2297,10 @@ function StudentPortal() {
                     </h2>
                   </div>
 
+                  <div className="elective-row">
+                    <strong>Term III · {summaryData.credits} credits</strong>
+                    {electiveButton}
+                  </div>
                   {summaryData.headers.length >
                   0 ? (
                     <div
@@ -2273,6 +2356,7 @@ function StudentPortal() {
                             )
                           )}
                         </tbody>
+                        <tfoot><tr><td><strong>Total credits</strong></td><td><strong>{summaryData.credits}</strong></td><td colSpan={5} /></tr></tfoot>
                       </table>
                     </div>
                   ) : (

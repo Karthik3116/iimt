@@ -55,7 +55,7 @@ function parseMenu(workbook) {
 }
 
 let client;
-function menuClient() {
+function driveClient() {
     if (client) return client;
     const file = 'mess-menu.local';
     const local = path.join(__dirname, file);
@@ -66,7 +66,7 @@ function menuClient() {
     return client;
 }
 
-async function downloadMenu(auth = menuClient()) {
+async function downloadMenu(auth = driveClient()) {
     const response = await auth.request({
         url: 'https://www.googleapis.com/drive/v3/files/' + sheetId + '/export',
         params: { mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
@@ -100,4 +100,4 @@ function createMenuHandler(load = downloadMenu) {
     };
 }
 
-module.exports = { createMenuHandler, parseMenu, downloadMenu };
+module.exports = { createMenuHandler, parseMenu, downloadMenu, driveClient };

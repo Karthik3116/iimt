@@ -4,7 +4,7 @@ const cors = require('cors');
 const axios = require('axios');
 const { createOltRelay, isHealthyRelay } = require('./oltRelay');
 const { createMenuHandler } = require('./messMenu');
-const ExcelJS = require('exceljs');
+const { core, electives, validElective, downloadTimetable } = require('./termThree');
 const mongoose = require('mongoose');
 const { OAuth2Client } = require('google-auth-library');
 const jwt = require('jsonwebtoken');
@@ -227,7 +227,15 @@ const userSchema = new mongoose.Schema({
     email: { type: String, unique: true, required: true },
     picture: String,
     defaultSection: { type: String, enum: ALL_SECTIONS, default: 'A' },
-    defaultTerm: { type: String, enum: ['Term-I', 'Term-II'], default: 'Term-II' },
+    defaultTerm: { type: String, enum: ['Term-I', 'Term-II', 'Term-III'], default: 'Term-III' },
+    termPreferenceFor: String,
+    elective: {
+        type: new mongoose.Schema({
+            code: { type: String, required: true, enum: electives.map(c => c.code) },
+            group: { type: String, required: true, enum: ['A', 'B'] }
+        }, { _id: false }),
+        default: null
+    },
     lastActive: { type: Date, default: Date.now },
     createdAt: { type: Date, default: Date.now },
     oltUsername: { type: String, default: '' },
@@ -449,7 +457,7 @@ app.get('/api/user/me', authenticateUser, async (req, res) => {
         userObj.hasOltCreds = !!(userObj.oltUsername && userObj.oltPassword);
         delete userObj.oltPassword;
 
-        res.json({ user: userObj });
+        res.json({ user: userObj, electives });
     } catch (error) {
         res.status(500).json({ error: 'Server error fetching profile.' });
     }
@@ -465,7 +473,7 @@ app.post('/api/user/section', authenticateUser, async (req, res) => {
             req.user.id,
             { defaultSection: String(section).toUpperCase() },
             { returnDocument: 'after' }
-        ).select('-__v');
+        ).select('-__v -oltPassword');
         res.json({ success: true, user });
     } catch (error) {
         res.status(500).json({ error: 'Server error saving section preference.' });
@@ -474,18 +482,34 @@ app.post('/api/user/section', authenticateUser, async (req, res) => {
 
 app.post('/api/user/term', authenticateUser, async (req, res) => {
     const { term } = req.body;
-    if (!term || !['Term-I', 'Term-II'].includes(term)) {
+    if (!term || !['Term-I', 'Term-II', 'Term-III'].includes(term)) {
         return res.status(400).json({ error: 'Invalid term.' });
     }
     try {
         const user = await User.findByIdAndUpdate(
             req.user.id,
-            { defaultTerm: term },
+            { defaultTerm: term, termPreferenceFor: 'Term-III' },
             { returnDocument: 'after' }
-        ).select('-__v');
+        ).select('-__v -oltPassword');
         res.json({ success: true, user });
     } catch (error) {
         res.status(500).json({ error: 'Server error saving term preference.' });
+    }
+});
+
+app.post('/api/user/elective', authenticateUser, async (req, res) => {
+    if (!validElective(req.body)) {
+        return res.status(400).json({ error: 'Select one Term III elective and Group A or B.' });
+    }
+    const { code, group } = req.body;
+    try {
+        const user = await User.findByIdAndUpdate(req.user.id,
+            { $set: { elective: { code, group } } },
+            { returnDocument: 'after', runValidators: true }).select('elective');
+        if (!user) return res.status(404).json({ error: 'User not found.' });
+        res.json({ elective: user.elective });
+    } catch {
+        res.status(500).json({ error: 'Could not save your elective. Please try again.' });
     }
 });
 
@@ -1914,7 +1938,8 @@ const TERMS = {
         "Marketing Management-II",
         "Operations Research for Managers",
         "The Entrepreneurial Manager"
-    ]
+    ],
+    "Term-III": [...core.map(course => course.name), 'Core Elective']
 };
 
 const attendanceProgress = new Map();
@@ -1954,7 +1979,7 @@ app.get('/api/attendance/progress', authenticateUser, (req, res) => {
     res.json(progress);
 });
 
-async function fetchOltAttendance({ username, password, section, term = "Term-II", onProgress }) {
+async function fetchOltAttendance({ username, password, section, term = "Term-II", elective, onProgress }) {
     const resolvedTerm = Object.prototype.hasOwnProperty.call(TERMS, term) ? term : "Term-II";
     const totalSteps = TERMS[resolvedTerm].length + 2;
     const report = (step, message, status = 'in_progress') => {
@@ -1963,7 +1988,9 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
 
     report(1, 'Connecting to OLT portal…');
 
-    const res = await oltRelay.fetchAttendance({ username, password, section, term: resolvedTerm });
+    const request = { username, password, section, term: resolvedTerm };
+    if (resolvedTerm === 'Term-III') request.elective = { code: elective.code, group: elective.group };
+    const res = await oltRelay.fetchAttendance(request);
 
     const payload = (res.data && typeof res.data === 'object') ? res.data : {};
     if (res.status !== 200 || !payload.success) {
@@ -1976,6 +2003,14 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
         throw err;
     }
 
+    // An outdated relay may silently switch an unknown term to Term II.
+    if (resolvedTerm === 'Term-III') {
+        const expected = [...core, electives.find(c => c.code === elective.code)];
+        if (payload.term !== resolvedTerm || payload.elective?.group !== elective.group ||
+            payload.elective?.code !== elective.code || expected.some(c => !payload.results?.[c.name])) {
+            throw Object.assign(new Error('The attendance relay needs the Term III update.'), { code: 'RELAY_ERROR' });
+        }
+    }
     const hasAnyRecord = Object.values(payload.results || {}).some(sub => sub.total > 0);
     report(
         totalSteps,
@@ -2000,6 +2035,9 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
         const section = ALL_SECTIONS.includes(requestedSection) ? requestedSection : (user.defaultSection || 'A');
         const requestedTerm = (req.body && req.body.term) || user.defaultTerm || 'Term-II';
         const term = Object.prototype.hasOwnProperty.call(TERMS, requestedTerm) ? requestedTerm : 'Term-II';
+        if (term === 'Term-III' && !validElective(user.elective)) {
+            return res.status(409).json({ code: 'ELECTIVE_REQUIRED', error: 'Set your elective and group first.' });
+        }
         totalSteps = TERMS[term].length + 2;
 
         let password;
@@ -2023,6 +2061,7 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
             password,
             section,
             term,
+            elective: user.elective,
             onProgress: (step, message, status, total) => {
                 setAttendanceProgress(userId, step, message, status, total);
             }
@@ -2064,301 +2103,6 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
 
 
 // ============================================================
-// 4. EXCEL PARSING HELPER FUNCTIONS
-// ============================================================
-
-const getCellText = (cell) => {
-    if (!cell || cell.value === null || cell.value === undefined) return '';
-    if (typeof cell.value === 'object') {
-        if (cell.type === ExcelJS.ValueType.Date || cell.value instanceof Date) return cell.value.toISOString();
-        if (cell.value.richText) return cell.value.richText.map(rt => rt.text).join('');
-        if ('formula' in cell.value || 'sharedFormula' in cell.value) {
-            let res = cell.value.result;
-            if (res !== undefined && res !== null) {
-                if (typeof res === 'object') {
-                    if (res.error) return res.error.toString();
-                    if (res instanceof Date) return res.toISOString();
-                    return JSON.stringify(res);
-                }
-                return res.toString();
-            }
-            return '';
-        }
-        if (cell.value.text) return cell.value.text.toString();
-        if (cell.value.error) return cell.value.error.toString();
-        try { return JSON.stringify(cell.value); } catch (e) { return ''; }
-    }
-    return cell.value.toString().trim();
-};
-
-const getCellColor = (cell) => {
-    if (!cell || !cell.fill) return null;
-    if (cell.fill.type === 'pattern' && cell.fill.fgColor) {
-        const argb = cell.fill.fgColor.argb;
-        if (argb && argb !== 'FFFFFFFF' && argb !== '00000000') {
-            if (argb.length === 8) return '#' + argb.substring(2);
-            if (argb.length === 6) return '#' + argb;
-        }
-    }
-    return null;
-};
-
-const colLetterToNumber = (letters) => {
-    let col = 0;
-    for (let i = 0; i < letters.length; i++) col = col * 26 + (letters.charCodeAt(i) - 64);
-    return col;
-};
-
-const parseMergeRange = (rangeStr) => {
-    const [start, end] = rangeStr.split(':');
-    const m1 = start.match(/^([A-Z]+)(\d+)$/);
-    const m2 = (end || start).match(/^([A-Z]+)(\d+)$/);
-    if (!m1 || !m2) return null;
-    return {
-        startCol: colLetterToNumber(m1[1]),
-        startRow: parseInt(m1[2], 10),
-        endCol: colLetterToNumber(m2[1]),
-        endRow: parseInt(m2[2], 10),
-    };
-};
-
-// ============================================================
-// 5. CORE EXTRACTION LOGIC (TIMETABLE)
-// ============================================================
-
-const extractSectionData = (workbook, section) => {
-    let targetCol = null;
-    let sectionEndCol = null;
-    let targetSheet = null;
-    let headerRowIdx = -1;
-
-    const secRegex = new RegExp(`SECTION\\s*[-|]?\\s*${section.toUpperCase()}\\b`);
-
-    for (const sheet of workbook.worksheets) {
-        const merges = (sheet.model && sheet.model.merges) || [];
-        for (const rangeStr of merges) {
-            const range = parseMergeRange(rangeStr);
-            if (!range || range.startRow !== 1) continue;
-            const titleCell = sheet.getCell(range.startRow, range.startCol);
-            const text = getCellText(titleCell).toUpperCase().replace(/\s+/g, ' ');
-
-            if (secRegex.test(text)) {
-                targetSheet = sheet;
-                targetCol = range.startCol;
-                sectionEndCol = range.endCol;
-                break;
-            }
-        }
-        if (targetCol) break;
-    }
-
-    if (!targetCol) {
-        for (const sheet of workbook.worksheets) {
-            let sheetHeaderRowIdx = -1;
-            let dayDateCols = [];
-
-            sheet.eachRow((row, rowNumber) => {
-                if (sheetHeaderRowIdx !== -1 && rowNumber > sheetHeaderRowIdx) return;
-                row.eachCell((cell, colNumber) => {
-                    const text = getCellText(cell).toUpperCase().replace(/\s+/g, ' ');
-                    if (text.includes('DAY AND DATE') || text.includes('DAY & DATE')) {
-                        sheetHeaderRowIdx = rowNumber;
-                        dayDateCols.push(colNumber);
-                    }
-                });
-            });
-
-            if (sheetHeaderRowIdx !== -1 && dayDateCols.length > 0) {
-                dayDateCols.sort((a, b) => a - b);
-                const secIdx = section.toUpperCase().charCodeAt(0) - 65;
-                if (secIdx >= 0 && secIdx < dayDateCols.length) {
-                    targetCol = dayDateCols[secIdx];
-                    sectionEndCol = secIdx + 1 < dayDateCols.length ? dayDateCols[secIdx + 1] - 1 : targetCol + 9;
-                    targetSheet = sheet;
-                    headerRowIdx = sheetHeaderRowIdx;
-                    break;
-                }
-            }
-        }
-    }
-
-    if (!targetCol || !targetSheet) return null;
-    const sheet = targetSheet;
-
-    if (headerRowIdx === -1) {
-        headerRowIdx = 2;
-        for (let r = 1; r <= 6; r++) {
-            const row = sheet.getRow(r);
-            let found = false;
-            for (let c = targetCol; c <= sectionEndCol; c++) {
-                const text = getCellText(row.getCell(c)).toUpperCase().replace(/\s+/g, ' ');
-                if (text.includes('DAY AND DATE') || text.includes('DAY & DATE')) {
-                    found = true;
-                    break;
-                }
-            }
-            if (found) { headerRowIdx = r; break; }
-        }
-    }
-
-    let timeHeaderRowIdx = headerRowIdx;
-    const countTimes = (r) => {
-        if (!r) return 0;
-        let count = 0;
-        for (let c = targetCol + 1; c <= sectionEndCol; c++) {
-            const txt = getCellText(r.getCell(c)).toLowerCase();
-            if (txt.includes('am') || txt.includes('pm') || /\d{1,2}:\d{2}/.test(txt)) count++;
-        }
-        return count;
-    };
-
-    const r1 = sheet.getRow(headerRowIdx);
-    const r2 = sheet.getRow(headerRowIdx + 1);
-    const r3 = sheet.getRow(headerRowIdx + 2);
-
-    if (countTimes(r1) < 2) {
-        if (countTimes(r2) >= 2) timeHeaderRowIdx = headerRowIdx + 1;
-        else if (countTimes(r3) >= 2) timeHeaderRowIdx = headerRowIdx + 2;
-    }
-
-    const colsSpan = sectionEndCol - targetCol + 1;
-    const timeHeaders = [];
-    for (let c = 0; c < colsSpan; c++) {
-        let th = getCellText(sheet.getCell(timeHeaderRowIdx, targetCol + c));
-        if (!th) th = getCellText(sheet.getCell(headerRowIdx, targetCol + c));
-        timeHeaders.push(th);
-    }
-
-    const timetable = [];
-    let summaryStartIndex = -1;
-
-    sheet.eachRow((row, rowNumber) => {
-        if (rowNumber <= Math.max(headerRowIdx, timeHeaderRowIdx)) return;
-
-        if (summaryStartIndex === -1) {
-            const c1 = getCellText(row.getCell(1)).toLowerCase();
-            const c2 = getCellText(row.getCell(2)).toLowerCase();
-            const t1 = getCellText(row.getCell(targetCol)).toLowerCase();
-
-            if (c1.includes('course') || c2.includes('actual teaching') || c1.includes('actual teaching') ||
-                t1.includes('course') || t1.includes('actual teaching')) {
-                summaryStartIndex = rowNumber;
-            }
-        }
-
-        if (summaryStartIndex === -1) {
-            const dateStr = getCellText(row.getCell(targetCol)).trim();
-            if (!dateStr) return;
-
-            let isoDate = null;
-            let dayStrParsed = '';
-
-            const dayMatch = dateStr.match(/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i);
-            const yearMatch = dateStr.match(/(202\d)/);
-            const dayExtract = dateStr.match(/\b(\d{1,2})\b/);
-            const monthExtract = dateStr.match(/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/i);
-
-            if (yearMatch && dayExtract && monthExtract) {
-                const dd = dayExtract[1].padStart(2, '0');
-                const monthMap = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
-                const mm = monthMap[monthExtract[1].toLowerCase()];
-                const yyyy = yearMatch[1];
-                isoDate = `${yyyy}-${mm}-${dd}`;
-                if (dayMatch) dayStrParsed = dayMatch[1];
-            } else {
-                const fallbackDate = new Date(dateStr);
-                if (!isNaN(fallbackDate.getTime())) {
-                    isoDate = fallbackDate.toISOString().split('T')[0];
-                    dayStrParsed = fallbackDate.toLocaleDateString('en-US', { weekday: 'short' });
-                }
-            }
-
-            if (isoDate) {
-                const dayStr = getCellText(row.getCell(targetCol + 1));
-                const dayEntry = { date: dateStr, day: dayStr || dayStrParsed || 'Day', isoDate, classes: [] };
-
-                for (let c = 2; c < colsSpan; c++) {
-                    const cell = row.getCell(targetCol + c);
-                    const subjectStr = getCellText(cell);
-                    let slotTime = timeHeaders[c] ? timeHeaders[c].replace(/(\r\n|\n|\r)/gm, " ").trim() : 'Event';
-
-                    if (slotTime.toLowerCase() === 'remarks') slotTime = 'Remarks / Event';
-
-                    if (subjectStr !== '') {
-                        let subject = subjectStr;
-                        let prof = '';
-                        const bracketMatch = subjectStr.match(/(.*)\[(.*)\]/);
-                        if (bracketMatch) {
-                            subject = bracketMatch[1].trim();
-                            prof = bracketMatch[2].trim();
-                        }
-
-                        const bgColor = getCellColor(cell);
-                        let status = null;
-                        if (bgColor) {
-                            const lowerColor = bgColor.toLowerCase();
-                            if (lowerColor.includes('eb3223') || lowerColor.includes('ff0000')) status = 'Cancelled';
-                            else if (lowerColor.includes('00b0f0') || lowerColor.includes('00a2e8')) status = 'Make-up Session';
-                            else status = 'Special Event';
-                        }
-                        dayEntry.classes.push({ time: slotTime, subject, prof, raw: subjectStr, color: bgColor, status });
-                    }
-                }
-                if (dayEntry.classes.length > 0) timetable.push(dayEntry);
-            }
-        }
-    });
-
-    timetable.sort((a, b) => a.isoDate.localeCompare(b.isoDate));
-    const subjectSessionCounter = {};
-    timetable.forEach(dayEntry => {
-        dayEntry.classes.forEach(cls => {
-            const isRemark = cls.time && cls.time.toLowerCase().includes('remarks');
-            if (isRemark || !cls.subject) return;
-            if (cls.status === 'Cancelled') return;
-
-            const key = cls.subject.trim().toLowerCase();
-            subjectSessionCounter[key] = (subjectSessionCounter[key] || 0) + 1;
-            cls.sessionNumber = subjectSessionCounter[key];
-        });
-    });
-
-    const summaryData = { headers: [], rows: [] };
-    if (summaryStartIndex !== -1) {
-        let actualTeachingCol = -1;
-        let minDistance = 9999;
-
-        sheet.getRow(summaryStartIndex).eachCell((cell, colNum) => {
-            const cellText = getCellText(cell).toLowerCase();
-            if (cellText.includes('actual teaching')) {
-                const dist = Math.abs(colNum - targetCol);
-                if (dist < minDistance) { minDistance = dist; actualTeachingCol = colNum; }
-            }
-        });
-
-        if (actualTeachingCol !== -1) {
-            summaryData.headers = ['Course', 'Actual Teaching', 'Pre-Mid', 'Post-Mid', 'Guest Speaker', 'Total'];
-            sheet.eachRow((row, rowNumber) => {
-                if (rowNumber > summaryStartIndex) {
-                    const course = getCellText(row.getCell(actualTeachingCol - 1));
-                    const actualTeaching = getCellText(row.getCell(actualTeachingCol));
-                    const preMid = getCellText(row.getCell(actualTeachingCol + 1));
-                    const postMid = getCellText(row.getCell(actualTeachingCol + 2));
-                    const guestSpeaker = getCellText(row.getCell(actualTeachingCol + 3));
-                    const total = getCellText(row.getCell(actualTeachingCol + 4));
-
-                    if (course && course.trim() !== '' && !course.toLowerCase().includes('class cancelled') && !course.toLowerCase().includes('make up session') && !course.toLowerCase().includes('course')) {
-                        summaryData.rows.push([course, actualTeaching, preMid, postMid, guestSpeaker, total]);
-                    }
-                }
-            });
-        }
-    }
-
-    return { timetable, summary: summaryData };
-};
-
-// ============================================================
 // 6. SAFE RECURSIVE BACKGROUND POLLING
 // ============================================================
 
@@ -2373,46 +2117,19 @@ const updateCache = async () => {
     isFetching = true;
 
     activeFetchPromise = (async () => {
-        let response = null;
-        let buffer = null;
-        let workbook = null;
-
         try {
-            console.log("[Cache] Downloading Excel sheet...");
-
-            const bridgeUrl = "https://script.google.com/macros/s/AKfycbzqdMacopeFnXZmc9MgnN2cdTyZjIqCbMyDUQvx6VAMounnDswc88hmu5vOmhLZSmTfgw/exec";
-            response = await axios.get(bridgeUrl, { responseType: 'text' });
-
-            buffer = Buffer.from(response.data, 'base64');
-
-            response.data = null;
-            response = null;
-
-            workbook = new ExcelJS.Workbook();
-            await workbook.xlsx.load(buffer);
-
-            buffer = null;
-
-            const newCache = {};
-            for (const sec of ALL_SECTIONS) {
-                const data = extractSectionData(workbook, sec);
-                if (data) newCache[sec] = data;
+            const newCache = await downloadTimetable();
+            if (!ALL_SECTIONS.every(section => newCache[section]?.timetable.length)) {
+                throw new Error('Incomplete Term III timetable.');
             }
-
-            workbook = null;
-
             globalCache = newCache;
             lastFetchTime = Date.now();
             console.log("[Cache] Update successful. Memory cleared.");
             return globalCache;
         } catch (error) {
-            console.error("[Cache Error] Failed to update:", error.message);
+            console.error("[Cache Error] Failed to update:", error.response?.status || error.code || error.name);
             throw error;
         } finally {
-            response = null;
-            buffer = null;
-            workbook = null;
-
             isFetching = false;
             activeFetchPromise = null;
         }
@@ -2436,6 +2153,7 @@ app.get('/api/mess-menu', authenticateUser, createMenuHandler());
 
 app.get('/api/timetable/:section', authenticateUser, async (req, res) => {
     const section = req.params.section.toUpperCase();
+    if (!ALL_SECTIONS.includes(section)) return res.status(400).json({ error: 'Invalid section.' });
     const forceRefresh = req.query.force === 'true';
 
     const buildMeta = () => ({
@@ -2451,9 +2169,9 @@ app.get('/api/timetable/:section', authenticateUser, async (req, res) => {
         }
 
         if (globalCache[section]) {
-            const eTag = `W/"${lastFetchTime}"`;
+            const eTag = `W/"t3-${section}-${lastFetchTime}"`;
             res.setHeader('ETag', eTag);
-            res.setHeader('Cache-Control', 'public, max-age=60');
+            res.setHeader('Cache-Control', 'private, max-age=60');
 
             if (req.headers['if-none-match'] === eTag) {
                 return res.status(304).end();
@@ -2466,7 +2184,7 @@ app.get('/api/timetable/:section', authenticateUser, async (req, res) => {
         await updateCache();
 
         if (globalCache[section]) {
-            const eTag = `W/"${lastFetchTime}"`;
+            const eTag = `W/"t3-${section}-${lastFetchTime}"`;
             res.setHeader('ETag', eTag);
             return res.json({ ...globalCache[section], meta: buildMeta() });
         } else {

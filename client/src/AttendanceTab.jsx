@@ -140,6 +140,7 @@ function AttendanceTab({
   setExpandedSubject,
   term,
   setTerm,
+  electiveButton,
   section,
   setSettingsSectionDraft,
   setShowSettingsModal
@@ -189,9 +190,11 @@ function AttendanceTab({
             >
               <option value="Term-I">Term-I</option>
               <option value="Term-II">Term-II</option>
+              <option value="Term-III">Term-III</option>
             </select>
           </div>
 
+          {term === 'Term-III' && electiveButton}
           <div>
             <button className="btn-submit" onClick={fetchAttendance}>Fetch Now</button>
             <button
@@ -276,6 +279,7 @@ function AttendanceTab({
     <div className="attendance-container">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '10px' }}>
         <h2 className="view-title" style={{ margin: 0 }}>Attendance Overview</h2>
+        {term === 'Term-III' && electiveButton}
 
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
           <select
@@ -290,6 +294,7 @@ function AttendanceTab({
           >
             <option value="Term-I">Term-I</option>
             <option value="Term-II">Term-II</option>
+            <option value="Term-III">Term-III</option>
           </select>
 
           <button
