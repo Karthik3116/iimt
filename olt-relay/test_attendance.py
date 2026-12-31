@@ -138,6 +138,46 @@ class AttendanceTest(unittest.TestCase):
             self.assertEqual(json.loads(response.body)['code'], 'ELECTIVE_REQUIRED')
         login.assert_not_called()
 
+    def test_explicit_no_data_still_checks_remaining_subjects_and_elective(self):
+        self.use_patch('app.login', return_value=(0, 0))
+        self.use_patch('app.wait_portal')
+        empty = {'notStarted': True, 'subjectValue': 'STR', 'sectionValue': 'section-A'}
+        step = self.use_patch('app.run_step', return_value=empty)
+        remaining = app.TERMS['Term-III'][1:]
+        fast = {name: {'notStarted': True} for name in remaining}
+        parallel = self.use_patch('app.fetch_parallel', return_value=(fast, []))
+        payload = app.FetchRequest(username='student', password='fixture', term='Term-III',
+                                   section='A', elective={'code': 'MLC', 'group': 'B'})
+
+        def reports():
+            response = app.olt_fetch(payload, os.getenv('OLT_RELAY_SECRET', ''))
+            self.assertEqual(response.status_code, 200)
+            return json.loads(response.body)['results']
+
+        results = reports()
+        self.assertEqual(len(results), 8)
+        self.assertTrue(all(r == app.not_started_result() for r in results.values()))
+        self.assertEqual(parallel.call_args.args[1:], (remaining, 'A', 'student', 'STR', 'section-A'))
+        self.assertEqual([(c.kwargs['subject'], c.args[2]) for c in step.call_args_list],
+                         [('Strategy', 'A'), ('Managerial Computing', 'B')])
+        fast[remaining[0]] = dict(headers=['Roll', 'Name', '1', 'Attended', 'Total'],
+                                  row=['student', 'Student', 'A', '0', '1'])
+        results = reports()
+        self.assertEqual(results[remaining[0]]['percentage'], '0.00')
+        self.assertTrue(results['Strategy']['notStarted'])
+        self.assertTrue(results['Managerial Computing']['notStarted'])
+
+    def test_unconfirmed_reports_are_not_given_as_unstarted(self):
+        timed_out = app.run_step(Mock(), 'Term-II', 'A', 'student', 'Business Ethics', timeout=0)
+        for raw in (timed_out, {'unmatched': True}):
+            self.assertFalse(app.format_report(raw)['notStarted'])
+        self.use_patch('app.login', return_value=(0, 0))
+        self.use_patch('app.wait_portal')
+        self.use_patch('app.run_step', return_value=timed_out)
+        response = self.fetch()
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(json.loads(response.body)['code'], 'OLT_TIMEOUT')
+
     def test_duplicate_busy_and_bounded_wait(self):
         with self.pool.checkout('student'):
             result = self.fetch('STUDENT')

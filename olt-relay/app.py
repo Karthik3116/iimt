@@ -330,6 +330,22 @@ def login(page, username: str, password: str, warm: bool) -> tuple[float, float]
 # ============================================================
 # JS: DROPDOWN STEPPER WITH REQUEST RECORDER
 # ============================================================
+EMPTY_REPORT_JS = r"""
+// OLT puts "No Data" either under the form or in a merged table cell.
+const hasEmptyReport = (doc, grid) => {
+  const empty = text => /^no\s+(?:data|records|attendance)(?:\s+(?:found|available))?[.!]?$/i.test(text.trim());
+  // Don't let a separate message override a report with actual class rows.
+  if (grid && [...grid.rows].some(r => r.cells.length >= 4 && r.querySelector('td') &&
+      !/roll/i.test(r.cells[0].textContent))) return false;
+  if (doc === document) return doc.body.innerText.split(/\r?\n/).some(empty);
+
+  // Detached HTML has no layout or innerText. Reject ambiguous/hidden placeholders.
+  return [...doc.querySelectorAll('td, div, span, p')].some(el =>
+    !el.children.length && empty(el.textContent) &&
+    !el.closest('[hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"]'));
+};
+"""
+
 STEP_JS = r"""
 const [program, term, subject, section, roll, recordTraffic] = arguments;
 
@@ -348,6 +364,7 @@ const installRecorder = () => {
   window.__oltHooked = true;
 
   const save = entry => {
+    if (!window.__oltRecording) return;
     const step = window.__oltStep || sessionStorage.getItem('__oltStep');
     if (step !== 'Subject' && step !== 'Section') return;
     try {
@@ -372,10 +389,12 @@ const installRecorder = () => {
       const method = (this.getAttribute('method') || this.method || 'GET').toUpperCase();
       save({ kind: 'form', url, method, headers: {}, body: formBody(this) });
     } catch {}
+    window.__oltSubmitting = true;
     return origSubmit.apply(this, arguments);
   };
 
   document.addEventListener('submit', e => {
+    setTimeout(() => { if (!e.defaultPrevented) window.__oltSubmitting = true; }, 0);
     try {
       const f = e.target;
       const s = e.submitter;
@@ -402,7 +421,8 @@ const installRecorder = () => {
       }
       save({ kind: 'fetch', url, method, headers, body });
     } catch {}
-    return origFetch.apply(this, arguments);
+    window.__oltPending++;
+    return origFetch.apply(this, arguments).finally(() => { window.__oltPending--; });
   };
 
   const origOpen = XMLHttpRequest.prototype.open;
@@ -430,10 +450,14 @@ const installRecorder = () => {
         save({ kind: 'xhr', ...this.__oltMeta, body: b });
       }
     } catch {}
+    this.addEventListener('loadend', () => { window.__oltPending--; }, { once: true });
+    window.__oltPending++;
     return origSend.apply(this, arguments);
   };
+  window.__oltPending = 0;
 };
 
+""" + EMPTY_REPORT_JS + r"""
 const norm = v => String(v || '').replace(/\s+/g, ' ').trim();
 const clean = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const loose = v => clean(v).replace(/s/g, '');
@@ -469,11 +493,13 @@ const form = document.querySelector('#attendanceForm');
 if (!form) return { wait: true };
 
 const busy = window.Sys?.WebForms?.PageRequestManager?.getInstance()?.get_isInAsyncPostBack();
-if (document.readyState !== 'complete' || busy || window.jQuery?.active) return { wait: true };
+if (document.readyState !== 'complete' || busy || window.jQuery?.active ||
+    window.__oltSubmitting || window.__oltPending) return { wait: true };
 
 const field = n => form.querySelector(`select[name="Selector.${n}"]`);
 const selected = f => norm(f?.selectedOptions?.[0]?.text);
-const grid = form.querySelector('table[id$="GridViewAttendanceMerged"]');
+const grid = [...document.querySelectorAll('table[id$="GridViewAttendanceMerged"]')]
+  .find(table => table.getClientRects().length);
 
 const steps = [
   ['Program', field('Program'), program],
@@ -505,8 +531,9 @@ for (const [label, f, wanted] of steps) {
     return { wait: true };
   }
   if (f.selectedIndex === opt.index) continue;
+  installRecorder();
+  window.__oltRecording = recordTraffic;
   if (recordTraffic) {
-    installRecorder();
     window.__oltStep = label;
     try { sessionStorage.setItem('__oltStep', label); } catch {}
   }
@@ -518,23 +545,23 @@ for (const [label, f, wanted] of steps) {
 }
 
 const old = window.__oldGrid;
-if (!grid || grid.rows.length < 2) {
-  const body = (form.textContent || '').toLowerCase();
-  if (/no\s+(records|data|attendance)|not\s+found/.test(body)) {
-    return { notStarted: true };
-  }
-  if (window.__changedAt && Date.now() - window.__changedAt > 3500) {
-    return { notStarted: true };
-  }
-  return { wait: true };
+// Only read a visible, complete message after the requested filters have settled.
+if (window.__changedAt && Date.now() - window.__changedAt < 200) return { wait: true };
+if (hasEmptyReport(document, grid)) {
+  return { notStarted: true, subjectValue: field('Subject').value, sectionValue: field('Section').value };
 }
+if (!grid || grid.rows.length < 2) return { wait: true };
 
 if (old && old[0] === grid && old[1] === grid.innerHTML) return { wait: true };
 
 const rawRows = [...grid.rows];
 const rows = rawRows.map(r => [...r.cells].map(c => norm(c.textContent)));
 const rowIdx = rows.findIndex(r => r[0] === roll);
-if (rowIdx === -1) return { wait: true };
+if (rowIdx === -1) {
+  if (rows.some(r => /roll/i.test(r[0]) && /total/i.test(r.at(-1))) &&
+      rows.some(r => /^\d+$/.test(r[0]))) return { unmatched: true };
+  return { wait: true };
+}
 const row = rows[rowIdx];
 
 const hdrIdx = rows.findIndex(r => r.length === row.length && /roll/i.test(r[0]));
@@ -566,6 +593,7 @@ PARALLEL_REPLAY_FN = r"""async ({ subjects, section, roll, firstSubjVal, firstSe
   const out = {};
   const diag = [];
   try {
+""" + EMPTY_REPORT_JS + r"""
     const norm = v => String(v || '').replace(/\s+/g, ' ').trim();
     const clean = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     const loose = v => clean(v).replace(/s/g, '');
@@ -601,10 +629,9 @@ PARALLEL_REPLAY_FN = r"""async ({ subjects, section, roll, firstSubjVal, firstSe
     };
 
     const extractHtml = (text, wantedSubj) => {
-      if (!text || !/GridViewAttendanceMerged/i.test(text)) return null;
+      if (!text || !/GridViewAttendanceMerged|no\s+(data|records|attendance)/i.test(text)) return null;
       const doc = new DOMParser().parseFromString(text, 'text/html');
       const grid = doc.querySelector('table[id$="GridViewAttendanceMerged"]');
-      if (!grid || grid.rows.length < 2) return null;
 
       const subjSel = doc.querySelector('select[name="Selector.Subject"]');
       const secSel = doc.querySelector('select[name="Selector.Section"]');
@@ -612,6 +639,14 @@ PARALLEL_REPLAY_FN = r"""async ({ subjects, section, roll, firstSubjVal, firstSe
       const sec = secSel ? selectedText(secSel) : section;
       if (subjSel && subj && !namesMatch(subj, wantedSubj)) return null;
       if (secSel && sec && !namesMatch(sec, section)) return null;
+
+      // A subject-only response can be an intermediate form with no section.
+      // Fall back to the live page unless both requested filters are confirmed.
+      if (clean(selectedText(subjSel)) === clean(wantedSubj) &&
+          clean(selectedText(secSel)) === clean(section) && hasEmptyReport(doc, grid)) {
+        return { notStarted: true };
+      }
+      if (!grid || grid.rows.length < 2) return null;
 
       const rawRows = [...grid.rows];
       const rows = rawRows.map(r => [...r.cells].map(c => norm(c.textContent)));
@@ -876,13 +911,13 @@ def run_step(
             if res.get("challenge"):
                 wait_portal(page, wait=CLOUDFLARE_WAIT)
                 continue
-            if res.get("notStarted") or "row" in res:
+            if res.get("notStarted") or res.get("unmatched") or "row" in res:
                 return res
             time.sleep(0.08 if res.get("changed") else 0.04)
         else:
             time.sleep(0.05)
 
-    return {"notStarted": True}
+    return {"timedOut": True}
 
 
 def fetch_parallel(
@@ -954,6 +989,9 @@ def parse_class_header(parts: list) -> dict:
 
 
 def format_report(report: dict) -> dict:
+    if report and (report.get("timedOut") or report.get("unmatched")):
+        reason = "timedOut" if report.get("timedOut") else "unmatched"
+        return {**not_started_result(), "notStarted": False, reason: True}
     if not report or report.get("notStarted") or "row" not in report:
         return not_started_result()
 
@@ -1028,7 +1066,9 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
                 timeout=FIRST_SUBJECT_TIMEOUT if idx == 0 else SUBJECT_TIMEOUT,
             )
             results[subject] = format_report(raw)
-            if raw and "row" in raw:
+            # An explicit empty report still confirms both filter values.
+            # Probe the remaining courses independently, including on day one.
+            if raw and ("row" in raw or (raw.get("subjectValue") and raw.get("sectionValue"))):
                 first_subj_val = raw.get("subjectValue", "")
                 first_sec_val = raw.get("sectionValue", "")
                 remaining = subjects[idx + 1:]
@@ -1060,6 +1100,10 @@ def scrape_olt(username: str, password: str, section: str, term: str, state: dic
             raw = run_step(page, resolved_term, elective.group, username,
                            subject=course, timeout=FIRST_SUBJECT_TIMEOUT)
             results[course] = format_report(raw)
+        if any(item.get("timedOut") for item in results.values()) and not any(
+            item["total"] for item in results.values()
+        ):
+            raise PortalTimeoutError("No attendance report completed with records")
         t_done = time.monotonic()
 
         diag_note = f", diag={';'.join(dict.fromkeys(diag))}" if diag else ""

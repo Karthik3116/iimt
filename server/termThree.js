@@ -2,6 +2,9 @@ const ExcelJS = require('exceljs');
 const { driveClient } = require('./messMenu');
 
 const workbookId = '1QSTf1u-FzmCiWboyY68bi_ZIcBykYt9o';
+// First calendar day of PGPM 2026–28 Term III. Removing old rows from
+// the workbook later must never put an active term back into preview.
+const publishedStart = '2027-01-01';
 const core = [
     ['STR', 'Strategy', 3],
     ['HRM', 'Human Resources Management', 1.5],
@@ -21,6 +24,21 @@ const electives = [
 
 function validElective(choice) {
     return electives.some(course => course.code === choice?.code) && ['A', 'B'].includes(choice.group);
+}
+
+function upcomingAttendance({ term, section, elective }, calendarStart = publishedStart, now = Date.now()) {
+    if (term !== 'Term-III' || !validElective(elective)) return null;
+    const startsOn = calendarStart < publishedStart ? calendarStart : publishedStart;
+    if (now >= Date.parse(startsOn + 'T00:00:00+05:30')) return null;
+
+    const courses = [...core, electives.find(course => course.code === elective.code)];
+    return {
+        success: true, term, section, startsOn,
+        elective: { code: elective.code, group: elective.group },
+        results: Object.fromEntries(courses.map(course => [course.name, {
+            classes: [], attended: 0, total: 0, percentage: null, notStarted: true
+        }]))
+    };
 }
 
 async function downloadTimetable(auth = driveClient()) {
@@ -81,6 +99,7 @@ function parseTimetable(workbook) {
     const shared = new Map();
     const electiveStats = new Map();
     const sections = {};
+    let calendarStart;
     for (const [index, { section, col }] of blocks.entries()) {
         const end = blocks[index + 1]?.col ?? sheet.columnCount + 1;
         const headers = [];
@@ -107,6 +126,7 @@ function parseTimetable(workbook) {
             }
             const date = isoDate(row.getCell(col));
             if (!date) return;
+            if (!calendarStart || date < calendarStart) calendarStart = date;
             if (!days.has(date)) days.set(date, new Map());
             for (const [i, time] of headers) {
                 const cell = row.getCell(i);
@@ -153,7 +173,7 @@ function parseTimetable(workbook) {
             });
         }
         sections[section] = {
-            term: 'Term-III', timetable, electives,
+            term: 'Term-III', calendarStart, timetable, electives,
             summary: { core, stats, electiveStats: Object.fromEntries(electiveStats) }
         };
     }
@@ -171,4 +191,4 @@ function minutes(time) {
     return ((Number(match[1]) % 12) + (/pm/i.test(match[3]) ? 12 : 0)) * 60 + Number(match[2]);
 }
 
-module.exports = { core, electives, validElective, parseTimetable, downloadTimetable };
+module.exports = { core, electives, validElective, upcomingAttendance, parseTimetable, downloadTimetable };

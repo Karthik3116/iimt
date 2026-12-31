@@ -116,7 +116,7 @@ function AttendanceLoading() {
 
       {seconds >= 25 && (
         <p style={{ fontSize: '0.85rem' }}>
-          OLT is slower than usual. Boosting speed for you :`)`
+          Still waiting for OLT to return your attendance…
         </p>
       )}
     </div>
@@ -134,6 +134,7 @@ function AttendanceTab({
   setAttendanceData,
   attendanceError,
   attendanceFetchedSection,
+  startsOn,
   isFetchingAttendance,
   fetchAttendance,
   expandedSubject,
@@ -218,7 +219,8 @@ function AttendanceTab({
   let overallAttended = 0;
   let overallTotal = 0;
 
-  Object.values(attendanceData || {}).forEach(sub => {
+  const subjects = Object.values(attendanceData);
+  subjects.forEach(sub => {
     if (sub.notStarted) return;
     overallAttended += sub.attended;
     overallTotal += sub.total;
@@ -227,11 +229,12 @@ function AttendanceTab({
   const overallPercentage =
     overallTotal > 0 ? ((overallAttended / overallTotal) * 100).toFixed(1) : 0;
 
-  const subjectCount = Object.keys(attendanceData || {}).length;
-  const noRecordsMatched = subjectCount === 0 || overallTotal === 0;
+  const allPending = subjects.length > 0 && subjects.every(sub =>
+    sub.notStarted === true && !sub.total && !sub.classes?.length
+  );
   const sectionMismatch = attendanceFetchedSection && attendanceFetchedSection !== section;
 
-  if (noRecordsMatched) {
+  if (!allPending && overallTotal === 0) {
     return (
       <div className="attendance-container">
         <div className="creds-card mismatch-card">
@@ -313,25 +316,43 @@ function AttendanceTab({
         <button className="btn-cancel" onClick={() => setShowCredsForm(true)}>Update Credentials</button>
       )}
 
-      <div className="attendance-summary-card">
-        <div className="summary-stat">
-          <div className="value">{overallAttended} / {overallTotal}</div>
-          <div className="label">Total Classes</div>
-        </div>
-        <div className="summary-stat">
-          <div className="value" style={{ color: overallPercentage < 80 ? '#ff4d4f' : '#4caf50' }}>
-            {overallPercentage}%
+      {allPending ? (
+        <div className="attendance-summary-card" role="status" style={{ justifyContent: 'start', gap: 14, padding: '1.2rem' }}>
+          <ClipboardCheck size={30} color="var(--accent-gold)" style={{ flexShrink: 0 }} />
+          <div>
+            <strong>
+              {startsOn
+                ? `Term III starts on ${new Date(startsOn).toLocaleDateString('en-IN', {
+                    day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata'
+                  })}`
+                : 'No attendance published yet'}
+            </strong>
+            <p style={{ margin: '6px 0 0', color: '#ddd', fontSize: '0.88rem', lineHeight: 1.5 }}>
+              Tap Sync after your first class to check for attendance on OLT.
+            </p>
           </div>
-          <div className="label">Overall Avg</div>
         </div>
-      </div>
+      ) : (
+        <div className="attendance-summary-card">
+          <div className="summary-stat">
+            <div className="value">{overallAttended} / {overallTotal}</div>
+            <div className="label">Total Classes</div>
+          </div>
+          <div className="summary-stat">
+            <div className="value" style={{ color: overallPercentage < 80 ? '#ff4d4f' : '#4caf50' }}>
+              {overallPercentage}%
+            </div>
+            <div className="label">Overall Avg</div>
+          </div>
+        </div>
+      )}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
         {Object.entries(attendanceData || {}).map(([subject, data], idx) => {
           const isExp = expandedSubject === subject;
-          const notStarted = data.notStarted || (!data.total && (data.classes || []).length === 0);
-          const pct = notStarted ? 0 : parseFloat(data.percentage) || 0;
-          const color = notStarted ? '#9aa0a6' : pct >= 80 ? '#4caf50' : pct >= 75 ? '#faad14' : '#ff4d4f';
+          const noClasses = data.notStarted || (!data.total && !data.classes?.length);
+          const pct = parseFloat(data.percentage) || 0;
+          const color = pct >= 80 ? '#4caf50' : pct >= 75 ? '#faad14' : '#ff4d4f';
 
           return (
             <div key={idx} className="subject-card">
@@ -345,12 +366,12 @@ function AttendanceTab({
                 <div className="subject-title">{subject}</div>
 
                 <div className="subject-stats">
-                  {notStarted ? (
+                  {noClasses ? (
                     <span style={{
-                      color: '#9aa0a6', fontWeight: 'bold', fontSize: '0.85rem', whiteSpace: 'nowrap',
+                      color: '#535a63', fontWeight: 'bold', fontSize: '0.85rem', whiteSpace: 'nowrap',
                       background: 'rgba(154,160,166,0.15)', padding: '4px 10px', borderRadius: '999px'
                     }}>
-                      Not started
+                      {data.timedOut ? 'Timed out' : data.unmatched ? 'No match' : 'Not started'}
                     </span>
                   ) : (
                     <>
@@ -379,7 +400,9 @@ function AttendanceTab({
 
                 {(data.classes || []).length === 0 && (
                   <div style={{ textAlign: 'center', color: '#888', padding: '10px' }}>
-                    {notStarted ? "Classes haven't started yet." : 'No records found.'}
+                    {data.timedOut ? 'OLT took too long. Tap Sync to try again.'
+                      : data.unmatched ? 'Your roll number was not listed for this subject.'
+                        : noClasses ? 'No attendance published for this subject yet.' : 'No records found.'}
                   </div>
                 )}
               </div>

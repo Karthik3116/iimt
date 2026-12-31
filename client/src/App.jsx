@@ -113,7 +113,6 @@ function StudentPortal() {
   const [attendanceError, setAttendanceError] = useState('');
   const [showCredsForm, setShowCredsForm] = useState(false);
   const [expandedSubject, setExpandedSubject] = useState(null);
-  const [attendanceFetchedSection, setAttendanceFetchedSection] = useState(null);
   const [fetchProgress, setFetchProgress] = useState({ step: 0, total: 8, message: '', status: 'idle' });
   const progressPollRef = useRef(null);
   const isFirstSectionRender = useRef(true);
@@ -319,7 +318,6 @@ function StudentPortal() {
     }
 
     setAttendanceData(null);
-    setAttendanceFetchedSection(null);
     setAttendanceError('');
   }, [section, term]);
 
@@ -687,8 +685,6 @@ function StudentPortal() {
       status: 'in_progress'
     });
 
-    const sectionAtFetchTime = section;
-
     // startProgressPolling();
 
     try {
@@ -710,11 +706,11 @@ function StudentPortal() {
         setAttendanceError('Your elective or term has changed. Reload your profile before fetching again.');
         return;
       }
-      setAttendanceData(res.data.results);
-
-      setAttendanceFetchedSection(
-        res.data.section || sectionAtFetchTime
-      );
+      setAttendanceData({
+        results: res.data.results,
+        section: res.data.section || section,
+        startsOn: res.data.startsOn
+      });
     } catch (err) {
       if (attendanceRequest.current !== request) return;
       if (err.response?.data?.code === 'ELECTIVE_REQUIRED') {
@@ -1937,10 +1933,11 @@ function StudentPortal() {
                   showCredsForm={showCredsForm}
                   setShowCredsForm={setShowCredsForm}
                   saveCredentials={saveCredentials}
-                  attendanceData={attendanceData}
+                  attendanceData={attendanceData?.results}
                   setAttendanceData={setAttendanceData}
                   attendanceError={attendanceError}
-                  attendanceFetchedSection={attendanceFetchedSection}
+                  attendanceFetchedSection={attendanceData?.section}
+                  startsOn={attendanceData?.startsOn}
                   isFetchingAttendance={isFetchingAttendance}
                   fetchAttendance={() => fetchAttendance()}
                   electiveButton={electiveButton}

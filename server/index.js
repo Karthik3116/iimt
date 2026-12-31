@@ -4,7 +4,7 @@ const cors = require('cors');
 const axios = require('axios');
 const { createOltRelay, isHealthyRelay } = require('./oltRelay');
 const { createMenuHandler } = require('./messMenu');
-const { core, electives, validElective, downloadTimetable } = require('./termThree');
+const { core, electives, validElective, upcomingAttendance, downloadTimetable } = require('./termThree');
 const mongoose = require('mongoose');
 const { OAuth2Client } = require('google-auth-library');
 const jwt = require('jsonwebtoken');
@@ -2011,12 +2011,11 @@ async function fetchOltAttendance({ username, password, section, term = "Term-II
             throw Object.assign(new Error('The attendance relay needs the Term III update.'), { code: 'RELAY_ERROR' });
         }
     }
-    const hasAnyRecord = Object.values(payload.results || {}).some(sub => sub.total > 0);
-    report(
-        totalSteps,
-        hasAnyRecord ? 'Done!' : 'Finished, but no matching records were found.',
-        'done'
-    );
+    const reports = Object.values(payload.results || {});
+    const pending = reports.length > 0 && reports.every(sub => sub.notStarted && !sub.total);
+    const message = reports.some(sub => sub.total > 0) ? 'Done!'
+        : pending ? 'No attendance published yet.' : 'Finished, but no matching records were found.';
+    report(totalSteps, message, 'done');
 
     return payload;
 }
@@ -2039,6 +2038,14 @@ app.post('/api/attendance/fetch', authenticateUser, async (req, res) => {
             return res.status(409).json({ code: 'ELECTIVE_REQUIRED', error: 'Set your elective and group first.' });
         }
         totalSteps = TERMS[term].length + 2;
+
+        // No OLT login or browser queue is needed before the first day of term.
+        const upcoming = upcomingAttendance({ term, section, elective: user.elective }, globalCache[section]?.calendarStart);
+        if (upcoming) {
+            setAttendanceProgress(userId, totalSteps, 'Term III has not started yet.', 'done', totalSteps);
+            clearAttendanceProgressSoon(userId);
+            return res.json(upcoming);
+        }
 
         let password;
         try {

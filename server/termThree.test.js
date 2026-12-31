@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const ExcelJS = require('exceljs');
-const { core, electives, validElective, parseTimetable } = require('./termThree');
+const { core, electives, validElective, upcomingAttendance, parseTimetable } = require('./termThree');
 
 function sample() {
     const workbook = new ExcelJS.Workbook();
@@ -45,9 +45,29 @@ test('Term III contains exactly the eleven OLT subjects and 18 student credits',
     }
 });
 
+test('before Term III, preview all eight subjects until midnight IST without blocking older terms', () => {
+    const student = { term: 'Term-III', section: 'A', elective: { code: 'MLC', group: 'B' } };
+    const start = Date.parse('2026-12-31T18:30:00Z');
+    const preview = upcomingAttendance(student, undefined, start - 1);
+    assert.deepEqual(preview, {
+        ...student, success: true, startsOn: '2027-01-01',
+        results: Object.fromEntries([...core.map(c => c.name), 'Managerial Computing'].map(name => [
+            name, { classes: [], attended: 0, total: 0, percentage: null, notStarted: true }
+        ]))
+    });
+    assert.equal(upcomingAttendance(student, undefined, start), null);
+    assert.equal(upcomingAttendance(student, '2027-01-05', start), null);
+    assert.equal(upcomingAttendance(student, '2026-12-31', start - 1), null);
+    assert.equal(upcomingAttendance({ ...student, elective: null }, undefined, start - 1), null);
+    for (const term of ['Term-I', 'Term-II']) {
+        assert.equal(upcomingAttendance({ ...student, term }, undefined, start - 1), null);
+    }
+});
+
 test('duplicated dates combine, same-time electives stay together and groups apply to all sections', async () => {
     const { scheduledDay, courseSummary } = await import('../client/src/termThree.js');
-    const { timetable, summary } = sample().G;
+    const { timetable, summary, calendarStart } = sample().G;
+    assert.equal(calendarStart, '2027-01-05');
     assert.equal(timetable.length, 2);
     const date = '2027-01-05';
     assert.deepEqual(timetable[0].classes.map(c => c.subject), ['STR', 'ELECTIVE', 'ELECTIVE']);
