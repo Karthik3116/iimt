@@ -605,12 +605,25 @@ return {
 
 
 # ============================================================
-# JS: PROBE-FIRST PARALLEL REPLAY VIA CDP Runtime.evaluate
+# JS: BOUNDED PARALLEL REPLAY IN THE STUDENT'S ISOLATED TAB
 # ============================================================
-PARALLEL_REPLAY_FN = r"""async ({ subjects, section, roll, firstSubjVal, firstSecVal }) => {
-  const out = {};
+PARALLEL_REPLAY_FN = r"""({ subjects, section, roll, firstSubjVal, firstSecVal, budgetMs }) => {
+  const reports = [];
   const diag = [];
-  try {
+  const batch = new AbortController();
+  let notify;
+  const timer = setTimeout(() => {
+    diag.push('parallel_deadline');
+    finish();
+  }, budgetMs);
+
+  function finish() {
+    clearTimeout(timer);
+    batch.abort();
+    notify?.();
+  }
+
+  async function run() {
 """ + EMPTY_REPORT_JS + r"""
     const norm = v => String(v || '').replace(/\s+/g, ' ').trim();
     const clean = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -779,13 +792,14 @@ PARALLEL_REPLAY_FN = r"""async ({ subjects, section, roll, firstSubjVal, firstSe
         }
       }
 
+      batch.signal.throwIfAborted();
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), 7000);
       try {
         const res = await fetch(url.href, {
           method,
           credentials: 'same-origin',
-          signal: ac.signal,
+          signal: AbortSignal.any([batch.signal, ac.signal]),
           headers: safeHeaders(rec.headers, isPost),
           body: isPost ? bodyStr : undefined,
         });
@@ -803,7 +817,7 @@ PARALLEL_REPLAY_FN = r"""async ({ subjects, section, roll, firstSubjVal, firstSe
     const subjSel = baseForm?.querySelector('select[name="Selector.Subject"]');
     if (!subjSel) {
       diag.push('no_subj_sel');
-      return { out, diag };
+      return;
     }
 
     let recSec = [...recs].reverse().find(r => r.step === 'Section');
@@ -818,7 +832,7 @@ PARALLEL_REPLAY_FN = r"""async ({ subjects, section, roll, firstSubjVal, firstSe
       const subAttr = (subjSel.getAttribute('onchange') || '').slice(0, 40);
       const secAttr = (baseForm.querySelector('select[name="Selector.Section"]')?.getAttribute('onchange') || '').slice(0, 40);
       diag.push(`no_rec(sub=${subAttr};sec=${secAttr})`);
-      return { out, diag };
+      return;
     }
 
     const describeRec = (tag, r) => {
@@ -833,7 +847,7 @@ PARALLEL_REPLAY_FN = r"""async ({ subjects, section, roll, firstSubjVal, firstSe
     const fetchOne = async (wantedSubj) => {
       try {
         const opt = findOpt(subjSel, wantedSubj);
-        if (!opt) return { notStarted: true };
+        if (!opt) return null;
 
         if (recSec) {
           const r1 = await sendRec(recSec, opt.value, firstSecVal, liveTokens);
@@ -869,36 +883,40 @@ PARALLEL_REPLAY_FN = r"""async ({ subjects, section, roll, firstSubjVal, firstSe
         }
         return null;
       } catch (e) {
-        diag.push(e?.name || 'err');
+        if (!batch.signal.aborted) diag.push(e?.name || 'err');
         return null;
       }
     };
 
-    const [probeSubj, ...rest] = subjects;
-    if (probeSubj) {
-      const probeRes = await fetchOne(probeSubj);
-      if (probeRes) {
-        out[probeSubj] = probeRes;
-        if (rest.length) {
-          const queue = [...rest];
-          const worker = async () => {
-            while (queue.length) {
-              const s = queue.shift();
-              const data = await fetchOne(s);
-              if (data) out[s] = data;
-            }
-          };
-          await Promise.all(Array.from({ length: Math.min(4, rest.length) }, worker));
+    // The initial live-page lookup already supplied the request template.
+    // A miss belongs to that subject only and never gates the rest of the queue.
+    const queue = [...subjects];
+    const worker = async () => {
+      while (queue.length && !batch.signal.aborted) {
+        const subject = queue.shift();
+        const data = await fetchOne(subject);
+        if (data && !batch.signal.aborted) {
+          reports.push([subject, data]);
+          notify?.();
         }
-      } else {
-        diag.unshift([describeRec('sub', recSubj), describeRec('sec', recSec)].filter(Boolean).join('|'));
-        diag.push('probe_miss');
       }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+    if (!reports.length && !batch.signal.aborted) {
+      diag.push('replay_miss', [describeRec('sub', recSubj), describeRec('sec', recSec)].filter(Boolean).join('|'));
     }
-  } catch (e) {
-    diag.push(`js_${e?.name || 'err'}:${String(e?.message || '').slice(0, 60)}`);
   }
-  return { out, diag };
+
+  run().catch(e => diag.push('js_' + (e?.name || 'err'))).finally(finish);
+  // CDP holds this function by reference for this fetch only. The caller
+  // acknowledges reports by offset, so a lost reply can be read again.
+  return async (offset, cancel) => {
+    if (cancel) finish();
+    if (!batch.signal.aborted && reports.length === offset) {
+      await new Promise(resolve => { notify = resolve; });
+    }
+    return { out: Object.fromEntries(reports.slice(offset)), done: batch.signal.aborted, diag };
+  };
 }"""
 
 
@@ -951,6 +969,27 @@ def fetch_parallel(
 ) -> tuple[dict, list]:
     if not subjects:
         return {}, []
+    reports, diag = {}, []
+    handle = None
+    deadline = time.monotonic() + PARALLEL_TIMEOUT
+
+    def collect(timeout, cancel=False):
+        response = page.run_cdp(
+            "Runtime.callFunctionOn",
+            objectId=handle,
+            functionDeclaration="function(offset, cancel) { return this(offset, cancel); }",
+            arguments=[{"value": len(reports)}, {"value": cancel}],
+            awaitPromise=True, returnByValue=True, _timeout=timeout,
+        )
+        value = response.get("result", {}).get("value")
+        if not isinstance(value, dict) or not isinstance(value.get("out"), dict):
+            raise ValueError("Invalid replay response")
+        reports.update(value["out"])
+        if value.get("done"):
+            diag.extend(value.get("diag", []))
+            return True
+        return False
+
     try:
         payload = json.dumps({
             "subjects": subjects,
@@ -958,27 +997,41 @@ def fetch_parallel(
             "roll": username,
             "firstSubjVal": first_subj_val,
             "firstSecVal": first_sec_val,
+            # Let Chromium abort pending requests and send its final reports
+            # before the outer CDP deadline, even if no more subjects finish.
+            "budgetMs": max(1, int(PARALLEL_TIMEOUT * 1000) - 500),
         })
         res = page.run_cdp(
             "Runtime.evaluate",
             expression=f"({PARALLEL_REPLAY_FN})({payload})",
-            awaitPromise=True,
-            returnByValue=True,
+            returnByValue=False,
             _timeout=PARALLEL_TIMEOUT,
         )
-        if res.get("exceptionDetails"):
-            desc = (
-                res["exceptionDetails"].get("exception", {}).get("description")
-                or res["exceptionDetails"].get("text")
-                or "eval_err"
-            )
-            return {}, [f"cdp_js:{str(desc).splitlines()[0][:80]}"]
-        val = res.get("result", {}).get("value")
-        if isinstance(val, dict):
-            return val.get("out") or {}, val.get("diag") or []
-        return {}, ["bad_eval_val"]
+        handle = res.get("result", {}).get("objectId")
+        if not handle or res.get("exceptionDetails"):
+            return {}, ["replay_start_failed"]
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Parallel replay deadline")
+            if collect(remaining):
+                break
     except Exception as err:
-        return {}, [f"py_{type(err).__name__}:{str(err)[:60]}"]
+        diag.append(f"replay_{type(err).__name__}")
+        if handle:
+            # The previous CDP reply might have been lost. Stop the workers
+            # and drain any unacknowledged reports before using the live form.
+            try:
+                collect(1, cancel=True)
+            except Exception:
+                pass  # A lost tab cannot invalidate reports already received.
+    finally:
+        if handle:
+            try:
+                page.run_cdp("Runtime.releaseObject", objectId=handle, _timeout=1)
+            except Exception:
+                pass  # Closing the isolated context also releases its handles.
+    return reports, diag
 
 
 # ============================================================
