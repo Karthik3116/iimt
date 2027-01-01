@@ -74,7 +74,13 @@ body {
 .dashboard-layout {
   display: flex;
   height: 100vh;
+  height: 100dvh;
   width: 100vw;
+}
+
+/* Lock the active scroll area only while the task sheet is mounted. */
+@media (min-width: 901px) {
+  .todo-overlay ~ .dashboard-layout > .main-content { overflow-y: hidden; }
 }
 
 /* ---- SIDEBAR ---- */
@@ -264,6 +270,9 @@ body {
   display: flex;
   flex-direction: column;
   gap: 1.25rem;
+  touch-action: pan-y pinch-zoom;
+  /* Clip day transitions without creating a second vertical scroll area. */
+  overflow-x: clip;
 }
 
 .class-card {
@@ -280,7 +289,9 @@ body {
   overflow: hidden;
 }
 
-.class-card:hover { transform: translateX(4px); }
+@media (hover: hover) {
+  .class-card:hover { transform: translateX(4px); }
+}
 
 .status-pill {
   position: absolute;
@@ -388,10 +399,25 @@ body {
 
 /* Mobile Responsive */
 @media (max-width: 900px) {
-  .dashboard-layout { flex-direction: column; overflow-y: auto; }
+  /* Keep the document still when mobile browser toolbars resize the viewport. */
+  html:has(.dashboard-layout), body:has(.dashboard-layout) {
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+    overscroll-behavior-y: none;
+  }
+  .dashboard-layout {
+    flex-direction: column;
+    width: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior-y: none;
+  }
+  .todo-overlay ~ .dashboard-layout { overflow-y: hidden; }
+  .mobile-topbar { flex-shrink: 0; }
   .sidebar { width: 100%; border-right: none; border-bottom: 1px solid var(--border-color); padding: 1.5rem; }
   .sec-grid { grid-template-columns: repeat(7, 1fr); }
-  .main-content { padding: 1.5rem; overflow-y: visible; }
+  .main-content { flex: 1 0 auto; min-width: 0; padding: 1.5rem; overflow: visible; }
   .class-card { flex-direction: column; align-items: flex-start; gap: 1rem; padding: 1.25rem; }
   .time-badge { width: 100%; margin-top: 0.5rem; }
   .class-details { padding-left: 0; border-left: none; border-top: 1px solid var(--border-color); padding-top: 1rem; width: 100%; flex-direction: column; align-items: flex-start; gap: 1rem; }
@@ -400,6 +426,13 @@ body {
 
 @media (max-width: 768px) {
   .dashboard-layout { --credit-height: calc(24px + env(safe-area-inset-bottom, 0px)); }
+  .dashboard-layout > .main-content {
+    width: 100%;
+    padding-bottom: calc(88px + var(--credit-height));
+  }
+  .main-content:has(> .todo-summary-bar) {
+    padding-bottom: calc(152px + var(--credit-height));
+  }
   .mobile-bottom-nav {
     display: grid !important;
     grid-template-columns: repeat(4, minmax(0, 1fr));

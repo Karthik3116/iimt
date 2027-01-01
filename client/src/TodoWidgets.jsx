@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { X, Plus, CheckSquare, Square, Trash2, ChevronUp, ChevronDown, ListTodo } from 'lucide-react';
 
 // Todos are now stored as: todos[date][section][subject] = [ {id, text, isCompleted}, ... ]
@@ -7,13 +7,6 @@ import { X, Plus, CheckSquare, Square, Trash2, ChevronUp, ChevronDown, ListTodo 
 
 export function TodoModal({ isOpen, onClose, activeClass, todos, onUpdate }) {
   const [newTask, setNewTask] = useState('');
-
-  // Lock body scroll when modal is open on mobile
-  useEffect(() => {
-    if (isOpen) document.body.style.overflow = 'hidden';
-    else document.body.style.overflow = 'unset';
-    return () => { document.body.style.overflow = 'unset'; };
-  }, [isOpen]);
 
   if (!isOpen || !activeClass) return null;
 

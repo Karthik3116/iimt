@@ -19,7 +19,7 @@ import ElectivePicker, { ElectiveButton } from './ElectivePicker';
 import AcademicSummary from './AcademicSummary';
 import { scheduledDay } from './termThree';
 import { createMenuSource } from './menuSource';
-import { getInjectedStyles } from './injectedStyles';
+import { injectedStyles } from './injectedStyles';
 import {
   SECTIONS,
   GOOGLE_CLIENT_ID,
@@ -85,10 +85,7 @@ function StudentPortal() {
   const [error, setError] = useState('');
 
   const [daySwipeAnim, setDaySwipeAnim] = useState('fade-in');
-  const [dragX, setDragX] = useState(0);
-  const [isDragging, setIsDragging] = useState(false);
-  const touchStartX = useRef(0);
-  const touchStartY = useRef(0);
+  const dayTouch = useRef(null);
 
   const [showSwipeHint, setShowSwipeHint] = useState(false);
   const hintHandledThisSession = useRef(false);
@@ -922,75 +919,37 @@ function StudentPortal() {
     setSelectedDate(newDate);
   };
 
-  const handleTouchStart = (e) => {
-    touchStartX.current =
-      e.touches[0].clientX;
-
-    touchStartY.current =
-      e.touches[0].clientY;
-
-    setIsDragging(true);
-    setDragX(0);
+  const handleTouchStart = ({ touches }) => {
+    dayTouch.current = touches.length === 1
+      ? { x: touches[0].clientX, y: touches[0].clientY }
+      : null;
   };
 
-  const handleTouchMove = (e) => {
-    if (!isDragging) return;
+  const cancelDaySwipe = () => {
+    dayTouch.current = null;
+  };
 
-    const deltaX =
-      e.touches[0].clientX -
-      touchStartX.current;
+  // Once a gesture turns vertical, leave the rest of it to native scrolling.
+  // Only animate the cards after a completed horizontal swipe.
+  const handleTouchMove = ({ touches }) => {
+    const start = dayTouch.current;
+    if (!start) return;
+    if (touches.length !== 1) return cancelDaySwipe();
+    const dx = Math.abs(touches[0].clientX - start.x);
+    const dy = Math.abs(touches[0].clientY - start.y);
+    if (dy > 10 && dy * 1.5 >= dx) cancelDaySwipe();
+  };
 
-    const deltaY =
-      e.touches[0].clientY -
-      touchStartY.current;
-
-    if (Math.abs(deltaX) > Math.abs(deltaY)) {
-      let resistance = 0.45;
-
-      if (
-        deltaX < 0 &&
-        (!maxDate || selectedDate >= maxDate)
-      ) {
-        resistance = 0.08;
-      }
-
-      if (
-        deltaX > 0 &&
-        (!minDate || selectedDate <= minDate)
-      ) {
-        resistance = 0.08;
-      }
-
-      setDragX(
-        deltaX * resistance
-      );
+  const handleTouchEnd = ({ changedTouches, touches }) => {
+    const start = dayTouch.current;
+    cancelDaySwipe();
+    if (!start || touches.length || changedTouches.length !== 1) return;
+    const dx = changedTouches[0].clientX - start.x;
+    const dy = changedTouches[0].clientY - start.y;
+    if (Math.abs(dx) >= SWIPE_THRESHOLD && Math.abs(dx) > 1.5 * Math.abs(dy)) {
+      goToDay(dx < 0 ? 'next' : 'prev');
     }
   };
-
-  const handleTouchEnd = () => {
-    setIsDragging(false);
-
-    if (
-      Math.abs(dragX) >
-      SWIPE_THRESHOLD
-    ) {
-      goToDay(
-        dragX < 0
-          ? 'next'
-          : 'prev'
-      );
-    }
-
-    setDragX(0);
-  };
-
-  const hasTasksToday =
-    todos[selectedDate]?.[section] &&
-    Object.keys(
-      todos[selectedDate][section]
-    ).length > 0;
-
-  const injectedStyles = getInjectedStyles(hasTasksToday);
 
   if (!user) {
     return (
@@ -1042,14 +1001,6 @@ function StudentPortal() {
       </GoogleOAuthProvider>
     );
   }
-
-  const dragStyle = {
-    transform: `translateX(${dragX}px) scale(${1 - Math.abs(dragX) / 3000})`,
-    opacity: 1 - Math.abs(dragX) / 500,
-    transition: isDragging
-      ? 'none'
-      : 'all 0.5s cubic-bezier(0.16, 1, 0.3, 1)',
-  };
 
   const nextRefreshMins = minutesToNextRefresh();
   const needsSchedule = activeTab === 'timetable' || activeTab === 'summary';
@@ -1966,15 +1917,10 @@ function StudentPortal() {
 
                   <section
                     className="timetable-section"
-                    onTouchStart={
-                      handleTouchStart
-                    }
-                    onTouchMove={
-                      handleTouchMove
-                    }
-                    onTouchEnd={
-                      handleTouchEnd
-                    }
+                    onTouchStart={handleTouchStart}
+                    onTouchMove={handleTouchMove}
+                    onTouchEnd={handleTouchEnd}
+                    onTouchCancel={cancelDaySwipe}
                   >
                     <div
                       key={selectedDate}
@@ -1985,10 +1931,7 @@ function StudentPortal() {
                         setDaySwipeAnim(null)
                       }
                     >
-                      <div
-                        className="day-drag-surface"
-                        style={dragStyle}
-                      >
+                      <div>
                         {!currentDayData &&
                           selectedDate && (
                             <div className="empty-state">

@@ -11,7 +11,7 @@ const configured = import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '');
 export const API_BASE_URL = configured || (import.meta.env.PROD ? origins.primary : 'http://localhost:5000');
 if (Object.values(origins).includes(API_BASE_URL)) installRouting(axios, API_BASE_URL);
 
-export const SWIPE_THRESHOLD = 40;
+export const SWIPE_THRESHOLD = 88; // Finger travel in CSS pixels
 export const SWIPE_HINT_MAX_SHOWS = 3;
 export const SWIPE_HINT_STORAGE_KEY = 'iimt_swipe_hint_shown_count';
 export const SWIPE_HINT_AUTO_DISMISS_MS = 3200;

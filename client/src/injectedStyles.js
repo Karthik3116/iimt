@@ -1,19 +1,6 @@
-export const getInjectedStyles = (hasTasksToday) => `
+export const injectedStyles = `
     /* --- MOBILE RESPONSIVENESS FIXES --- */
     @media (max-width: 768px) {
-      .dashboard-layout {
-        min-height: 100dvh;
-      }
-
-      .main-content {
-        padding-bottom: ${hasTasksToday ? '160px' : '120px'} !important;
-        transition: padding-bottom 0.3s ease;
-      }
-
-      .timetable-section {
-        padding-bottom: env(safe-area-inset-bottom, 40px);
-      }
-
       .mobile-swipe-hint {
         display: flex !important;
       }
@@ -53,11 +40,6 @@ export const getInjectedStyles = (hasTasksToday) => `
       /* --- MOBILE ACCOUNT HEADER --- */
       .sidebar {
         display: none !important;
-      }
-
-      .dashboard-layout {
-        min-height: 100dvh;
-        width: 100%;
       }
 
       .mobile-topbar {
@@ -223,12 +205,6 @@ export const getInjectedStyles = (hasTasksToday) => `
 
       .mobile-profile-action.danger {
         color: #ef8888;
-      }
-
-      .main-content {
-        width: 100%;
-        padding-bottom: calc(112px + env(safe-area-inset-bottom, 0px)) !important;
-        box-sizing: border-box;
       }
 
       .mobile-bottom-nav-btn {
@@ -451,14 +427,8 @@ export const getInjectedStyles = (hasTasksToday) => `
       user-select: none;
     }
 
-    .timetable-section {
-      touch-action: pan-y;
-      overflow-x: hidden;
-    }
-
     .day-anim-wrapper {
       width: 100%;
-      will-change: transform, opacity;
     }
 
     @keyframes premiumSlideInRight {
@@ -951,6 +921,7 @@ export const getInjectedStyles = (hasTasksToday) => `
     .todo-list-container {
       flex: 1;
       overflow-y: auto;
+      overscroll-behavior-y: contain;
       display: flex;
       flex-direction: column;
       gap: 8px;
