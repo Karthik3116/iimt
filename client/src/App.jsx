@@ -4,7 +4,7 @@ import { GoogleOAuthProvider, GoogleLogin, googleLogout } from '@react-oauth/goo
 import {
   Clock, User as UserIcon, Info, Calendar, Table2, CalendarSync, LogOut,
   RefreshCw, ChevronLeft, ChevronRight, Hand, MessageSquare, ListTodo,
-  Settings, Download, ExternalLink, Share, ClipboardCheck, ChevronDown, X, Sparkles, Utensils
+  Settings, Download, ExternalLink, Share, ClipboardCheck, ChevronDown, X, Sparkles, Utensils, Zap
 } from 'lucide-react';
 import { Analytics } from '@vercel/analytics/react';
 
@@ -39,6 +39,14 @@ import './App.css';
 // Re-exported so other files that import { trackEvent } from './App' keep working
 export { trackEvent };
 
+function TeamCredit() {
+  return (
+    <footer className="team-credit">
+      © Made by <strong>Team Mahismathi</strong>
+      <Zap aria-hidden="true" size={15} fill="currentColor" strokeWidth={2.5} />
+    </footer>
+  );
+}
 
 
 function App() {
@@ -1028,6 +1036,7 @@ function StudentPortal() {
               *Requires @iimtrichy.ac.in email address
             </p>
           </div>
+          <TeamCredit />
         </div>
         {installDialog}
       </GoogleOAuthProvider>
@@ -2263,6 +2272,7 @@ function StudentPortal() {
             <span>Mess Menu</span>
           </button>
         </nav>
+        <TeamCredit />
       </div>
 
       <Analytics />

@@ -231,31 +231,6 @@ export const getInjectedStyles = (hasTasksToday) => `
         box-sizing: border-box;
       }
 
-      .mobile-bottom-nav {
-        display: grid !important;
-        grid-template-columns: repeat(4, minmax(0, 1fr));
-        align-items: center;
-        gap: 4px;
-        position: fixed;
-        left: 50%;
-        bottom: max(12px, env(safe-area-inset-bottom, 12px));
-        transform: translateX(-50%);
-        width: calc(100% - 20px);
-        max-width: 560px;
-        min-height: 80px;
-        padding: 8px;
-        background: #1b2332;
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        border-radius: 26px;
-        box-shadow:
-          0 18px 45px rgba(10, 16, 28, 0.28),
-          0 4px 14px rgba(10, 16, 28, 0.18);
-        z-index: 1200;
-        box-sizing: border-box;
-        -webkit-backdrop-filter: blur(18px);
-        backdrop-filter: blur(18px);
-      }
-
       .mobile-bottom-nav-btn {
         position: relative;
         min-width: 0;

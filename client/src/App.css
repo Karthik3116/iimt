@@ -26,12 +26,14 @@ body {
 /* Keep both sign-in and installation accessible on short screens. */
 .login-wrapper {
   display: flex;
+  flex-direction: column;
   height: 100vh;
   height: 100dvh;
   background: var(--bg-primary);
   overflow-y: auto;
 }
 .login-card {
+  flex: none;
   margin: auto;
   padding: 3rem min(3rem, 10vw);
   background: #fff;
@@ -42,6 +44,31 @@ body {
 }
 .login-card h1 { color: var(--accent-gold); margin-bottom: .5rem; }
 .login-term { color: var(--text-secondary); margin-bottom: 2rem; }
+
+.team-credit {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: .72rem;
+  line-height: 1.2;
+  color: var(--text-secondary);
+}
+.team-credit strong, .team-credit svg { color: var(--accent-gold); }
+.login-wrapper .team-credit { padding: 12px 0 calc(12px + env(safe-area-inset-bottom, 0px)); }
+.dashboard-layout > .team-credit { min-height: 36px; }
+@media (min-width: 901px) {
+  .dashboard-layout > .sidebar { height: calc(100% - 36px); overflow-y: auto; }
+  .dashboard-layout > .team-credit {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    width: var(--sidebar-width);
+    background: var(--bg-surface);
+    border-right: 1px solid var(--border-color);
+  }
+}
 
 /* Dashboard Layout */
 .dashboard-layout {
@@ -372,9 +399,44 @@ body {
 }
 
 @media (max-width: 768px) {
+  .dashboard-layout { --credit-height: calc(24px + env(safe-area-inset-bottom, 0px)); }
+  .mobile-bottom-nav {
+    display: grid !important;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    align-items: center;
+    gap: 4px;
+    position: fixed;
+    left: 50%;
+    bottom: var(--credit-height);
+    transform: translateX(-50%);
+    width: calc(100% - 20px);
+    max-width: 560px;
+    min-height: 80px;
+    padding: 8px;
+    background: #1b2332;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 26px;
+    box-shadow:
+      0 18px 45px rgba(10, 16, 28, 0.28),
+      0 4px 14px rgba(10, 16, 28, 0.18);
+    z-index: 1200;
+    box-sizing: border-box;
+    -webkit-backdrop-filter: blur(18px);
+    backdrop-filter: blur(18px);
+  }
+  .dashboard-layout > .team-credit {
+    min-height: 0;
+    position: fixed;
+    inset: auto 0 0;
+    z-index: 1200;
+    background: var(--bg-base);
+    height: var(--credit-height);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    pointer-events: none;
+  }
   .main-content.summary-view {
     padding: 12px 10px;
-    padding-bottom: calc(90px + max(12px, env(safe-area-inset-bottom))) !important;
+    padding-bottom: calc(82px + var(--credit-height)) !important;
   }
   .summary-heading { margin: 0 2px 12px; gap: 5px; }
   .summary-heading .view-title { font-size: clamp(14px, 4.2vw, 22px); line-height: 1.25; }
