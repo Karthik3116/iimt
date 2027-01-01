@@ -23,6 +23,26 @@ body {
   overflow: hidden;
 }
 
+/* Keep both sign-in and installation accessible on short screens. */
+.login-wrapper {
+  display: flex;
+  height: 100vh;
+  height: 100dvh;
+  background: var(--bg-primary);
+  overflow-y: auto;
+}
+.login-card {
+  margin: auto;
+  padding: 3rem min(3rem, 10vw);
+  background: #fff;
+  border-radius: 12px;
+  box-shadow: 0 4px 12px rgba(0,0,0,.1);
+  text-align: center;
+  min-width: min(100%, 320px);
+}
+.login-card h1 { color: var(--accent-gold); margin-bottom: .5rem; }
+.login-term { color: var(--text-secondary); margin-bottom: 2rem; }
+
 /* Dashboard Layout */
 .dashboard-layout {
   display: flex;

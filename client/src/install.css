@@ -1,0 +1,49 @@
+.login-install {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  margin-top: 1rem;
+  padding: 0 1rem;
+  color: #644712;
+  background: #fff9ed;
+  border: 1px solid var(--accent-gold);
+  border-radius: 8px;
+  font-size: .86rem;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.mobile-profile-actions .danger:nth-child(3) { grid-column: 1 / -1; }
+.install-help {
+  margin: auto;
+  padding: 0;
+  border: none;
+  border-radius: 16px;
+  width: min(90vw, 400px);
+  max-height: 90dvh;
+  color: #243046;
+  background: white;
+  box-shadow: 0 10px 40px #0003;
+  overflow-wrap: anywhere;
+}
+.install-help::backdrop { background: #0009; backdrop-filter: blur(4px); }
+.install-help > div { padding: 1.5rem; }
+.install-help h3, .install-help footer { display: flex; align-items: center; gap: 10px; }
+.install-help svg { vertical-align: middle; }
+.install-help p, .install-help ol { margin-top: 1rem; font-size: .92rem; line-height: 1.55; }
+.install-help ol { padding-left: 1.2rem; }
+.install-help li + li { margin-top: .5rem; }
+.install-help footer { justify-content: flex-end; margin-top: 1.25rem; }
+.install-help button {
+  padding: .65rem 1rem;
+  border: none;
+  border-radius: 7px;
+  background: #edf0f4;
+  color: inherit;
+  font-family: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+.install-help button:last-child { background: var(--accent-gold); color: #171717; }

@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import axios from 'axios';
 import { GoogleOAuthProvider, GoogleLogin, googleLogout } from '@react-oauth/google';
 import {
   Clock, User as UserIcon, Info, Calendar, Table2, CalendarSync, LogOut,
   RefreshCw, ChevronLeft, ChevronRight, Hand, MessageSquare, ListTodo,
-  Settings, Download, Share, ClipboardCheck, ChevronDown, X, Sparkles, Utensils
+  Settings, Download, ExternalLink, Share, ClipboardCheck, ChevronDown, X, Sparkles, Utensils
 } from 'lucide-react';
 import { Analytics } from '@vercel/analytics/react';
 
@@ -12,6 +12,8 @@ import { Analytics } from '@vercel/analytics/react';
 import { TodoModal, TodoSummaryBar } from './TodoWidgets';
 import AdminPortal from './Admin';
 import AttendanceTab from './AttendanceTab';
+import InstallHelp from './InstallHelp';
+import { watchPortalInstall } from './portalInstall';
 import MessMenu from './MessMenu';
 import ElectivePicker, { ElectiveButton } from './ElectivePicker';
 import AcademicSummary from './AcademicSummary';
@@ -119,41 +121,17 @@ function StudentPortal() {
 
   const [showFeatureBanner, setShowFeatureBanner] = useState(false);
 
-  const [deferredPrompt, setDeferredPrompt] = useState(null);
-  const [isInstallable, setIsInstallable] = useState(false);
-  const [isIOS, setIsIOS] = useState(false);
-  const [showIOSPrompt, setShowIOSPrompt] = useState(false);
+  const [installAction, setInstallAction] = useState(null);
+  const [installHelp, setInstallHelp] = useState(null);
+  const InstallIcon = installAction?.installed ? ExternalLink : Download;
+  const installLabel = installAction?.installed ? 'Open App' : 'Install App';
+  const installDialog = installHelp && <InstallHelp mode={installHelp} onClose={() => setInstallHelp(null)} />;
 
   useEffect(() => {
     if (/^\/assign\/?$/.test(window.location.pathname)) window.history.replaceState({}, '', '/');
   }, []);
 
-  useEffect(() => {
-    const userAgent = window.navigator.userAgent.toLowerCase();
-    const isIOSDevice = /iphone|ipad|ipod/.test(userAgent);
-    const isStandalone = ('standalone' in window.navigator) && (window.navigator.standalone);
-
-    if (isIOSDevice && !isStandalone) {
-      setIsIOS(true);
-      setIsInstallable(true);
-    }
-
-    const handleBeforeInstallPrompt = (e) => {
-      e.preventDefault();
-      setDeferredPrompt(e);
-      setIsInstallable(true);
-    };
-
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    window.addEventListener('appinstalled', () => {
-      setIsInstallable(false);
-      setDeferredPrompt(null);
-    });
-
-    return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    };
-  }, []);
+  useLayoutEffect(() => watchPortalInstall(window, setInstallAction, setInstallHelp), []);
 
   // Persistent 5-Day OLT setup popup
   useEffect(() => {
@@ -213,20 +191,11 @@ function StudentPortal() {
     }
   };
 
-  const handleInstallClick = async () => {
-    trackEvent('button_click', 'install_app');
-    if (isIOS) {
-      setShowIOSPrompt(true);
-      return;
-    }
-    if (!deferredPrompt) return;
-
-    deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
-      setIsInstallable(false);
-      setDeferredPrompt(null);
-    }
+  const handleInstallClick = () => {
+    if (!installAction || installAction.busy) return;
+    installAction.activate();
+    setShowMobileMenu(false);
+    trackEvent('button_click', installAction.installed ? 'open_app' : 'install_app');
   };
 
   const getTodayIST = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
@@ -1018,51 +987,22 @@ function StudentPortal() {
   if (!user) {
     return (
       <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID}>
-        <div
-          className="login-wrapper"
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            height: '100vh',
-            background: 'var(--bg-primary)'
-          }}
-        >
-          <div
-            className="login-card"
-            style={{
-              padding: '3rem',
-              background: '#fff',
-              borderRadius: '12px',
-              boxShadow: '0 4px 12px rgba(0,0,0,0.1)',
-              textAlign: 'center',
-              minWidth: '320px'
-            }}
-          >
-            <h1
-              style={{
-                color: 'var(--accent-gold)',
-                marginBottom: '0.5rem'
-              }}
-            >
-              IIM Trichy
-            </h1>
-
-            <p
-              style={{
-                color: 'var(--text-secondary)',
-                marginBottom: '2rem'
-              }}
-            >
-              PGPM Term-III Portal
-            </p>
+        <div className="login-wrapper">
+          <div className="login-card">
+            <h1>IIM Trichy</h1>
+            <p className="login-term">PGPM Term-III Portal</p>
 
             <GoogleLogin
               onSuccess={handleGoogleSuccess}
               onError={() => setAuthError('Google Login Failed')}
               useOneTap
             />
+
+            {installAction && (
+              <button type="button" className="login-install" disabled={installAction.busy} onClick={handleInstallClick}>
+                <InstallIcon size={16} /> {installLabel}
+              </button>
+            )}
 
             {signingIn && <p role="status">Connecting to the portal&hellip;</p>}
             {authError && (
@@ -1089,6 +1029,7 @@ function StudentPortal() {
             </p>
           </div>
         </div>
+        {installDialog}
       </GoogleOAuthProvider>
     );
   }
@@ -1205,62 +1146,7 @@ function StudentPortal() {
         </button>
       )}
 
-      {showIOSPrompt && (
-        <div
-          className="modal-overlay"
-          onClick={() =>
-            setShowIOSPrompt(false)
-          }
-        >
-          <div
-            className="modal-content"
-            onClick={e =>
-              e.stopPropagation()
-            }
-          >
-            <h3 style={{ margin: 0 }}>
-              Install on iOS
-            </h3>
-
-            <p
-              style={{
-                fontSize: '0.95rem',
-                color: '#666',
-                margin: '10px 0',
-                lineHeight: '1.5'
-              }}
-            >
-              To install this app on your iPhone or iPad:
-              <br />
-              <br />
-              1. Tap the <strong>Share</strong> button{' '}
-              <Share
-                size={16}
-                style={{
-                  display: 'inline',
-                  verticalAlign: 'middle',
-                  margin: '0 2px'
-                }}
-              />{' '}
-              at the bottom of Safari.
-              <br />
-              2. Scroll down and select{' '}
-              <strong>"Add to Home Screen"</strong>.
-            </p>
-
-            <div className="modal-actions">
-              <button
-                className="btn-submit"
-                onClick={() =>
-                  setShowIOSPrompt(false)
-                }
-              >
-                Got it
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {installDialog}
 
       {showFeedbackModal && (
         <div
@@ -1543,21 +1429,13 @@ function StudentPortal() {
                   Feedback
                 </button>
 
-                <button
-                  type="button"
-                  className="mobile-profile-action"
-                  onClick={() => {
-                    if (isInstallable) {
-                      handleInstallClick();
-                      setShowMobileMenu(false);
-                    }
-                  }}
-                  disabled={!isInstallable}
-                  style={!isInstallable ? { opacity: 0.45, cursor: 'default' } : undefined}
-                >
-                  <Download size={16} />
-                  Install
-                </button>
+                {installAction && (
+                  <button type="button" className="mobile-profile-action"
+                    disabled={installAction.busy} onClick={handleInstallClick}>
+                    <InstallIcon size={16} />
+                    {installLabel}
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1742,8 +1620,10 @@ function StudentPortal() {
               gap: '10px'
             }}
           >
-            {isInstallable && (
+            {installAction && (
               <button
+                type="button"
+                disabled={installAction.busy}
                 onClick={handleInstallClick}
                 className="nav-btn"
                 style={{
@@ -1752,8 +1632,8 @@ function StudentPortal() {
                   fontWeight: 'bold'
                 }}
               >
-                <Download size={18} />
-                Install App
+                <InstallIcon size={18} />
+                {installLabel}
               </button>
             )}
 

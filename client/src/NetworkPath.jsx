@@ -16,6 +16,9 @@ function time(value) {
 
 function healthLabel(info) {
   if (info?.suspended) return 'Suspended';
+  if (info?.timedOut) return 'Timed out';
+  if (info?.httpStatus === 429) return 'Rate limited';
+  if (info?.reachable === false && info.httpStatus) return 'Not ready';
   if (info?.reachable === false) return 'Unreachable';
   if (info?.self) return 'Serving';
   return info?.reachable ? 'Reachable' : 'Not checked';
@@ -51,7 +54,7 @@ function Fork({ name, icon, role, health, enabled }) {
           const info = health?.[key];
           const selected = role === key;
           const down = info?.reachable === false;
-          const note = selected && !down ? 'Selected' : healthLabel(info);
+          const note = selected && !down && !info?.timedOut ? 'Selected' : healthLabel(info);
           return <Node key={key} icon={icon} on={enabled && selected} down={down}
             label={roleNames[key] + ' ' + name} note={note} />;
         })}
@@ -115,6 +118,7 @@ function ServicePanel({ title, icon: Icon, urls, health, selected, children }) {
         const metrics = [
           info?.httpStatus && 'HTTP ' + info.httpStatus,
           Number.isFinite(info?.latencyMs) && info.latencyMs + ' ms',
+          info?.attempts > 1 && info.attempts + ' attempts',
           info?.checkedAt && time(info.checkedAt)
         ].filter(Boolean);
         return (
@@ -147,7 +151,8 @@ export function NetworkProbe({ password }) {
     setBusy(probe ? 'probe' : 'refresh');
     try {
       const { data } = await axios.post(`${API_BASE_URL}/api/admin/routing-status`, { password, probe }, {
-        signal: controller.signal, timeout: 12000
+        // Manual checks allow Render to wake sleeping services. Passive reads stay quick.
+        signal: controller.signal, timeout: probe ? 85000 : 12000
       });
       if (controller.signal.aborted) return;
       if (!data?.checkedAt || !(data.servingInstance || data.activeBackend)) {
@@ -217,7 +222,8 @@ export function NetworkProbe({ password }) {
           </ServicePanel>
           <ServicePanel title="Docker relays" icon={Box} urls={routing?.dockerUrls}
             health={routing?.dockerHealth} selected={routing?.activeDocker}>
-            Probe Now checks both relays and the standby API without switching routes or signing in to OLT.
+            {busy === 'probe' ? 'Checking both relays and the standby API. Sleeping services may take about a minute.' :
+              'Probe Now checks both relays and the standby API without switching routes or signing in to OLT.'}
           </ServicePanel>
         </div>
       </div>

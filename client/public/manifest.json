@@ -13,8 +13,14 @@
       "sizes": "512x512"
     }
   ],
-  "start_url": ".",
+  "id": "/",
+  "scope": "/",
+  "start_url": "/",
   "display": "standalone",
+  "launch_handler": { "client_mode": "navigate-existing" },
+  "related_applications": [
+    { "platform": "webapp", "url": "/manifest.json" }
+  ],
   "theme_color": "#dba315",
   "background_color": "#ffffff"
 }

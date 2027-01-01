@@ -2,7 +2,8 @@ require("dotenv").config();
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
-const { createOltRelay, isHealthyRelay } = require('./oltRelay');
+const { createOltRelay } = require('./oltRelay');
+const { probeEndpoint } = require('./networkProbe');
 const { createMenuHandler } = require('./messMenu');
 const { apiLimits, admitGoogleAccount } = require('./studentLimits');
 const { core, electives, validElective, upcomingAttendance, downloadTimetable } = require('./termThree');
@@ -103,29 +104,6 @@ function detectServingInstance(req) {
         } catch { /* ignore invalid url */ }
     }
     return 'standalone';
-}
-
-// Only an explicit admin probe contacts standby services. Polling reads recent observations.
-async function probeEndpoint(origin, api) {
-    const started = Date.now();
-    try {
-        const response = await fetch(new URL(api ? '/health/ready' : '/', origin), {
-            signal: AbortSignal.timeout(4500), redirect: 'error', cache: 'no-store'
-        });
-        const text = await response.text();
-        const suspended = /service (has been )?suspended/i.test(text);
-        let data;
-        try { data = JSON.parse(text); } catch { /* HTML outage page */ }
-        const reachable = api ? response.ok && data?.ready === true :
-            isHealthyRelay({ status: response.status, data });
-        return {
-            reachable, suspended, httpStatus: response.status, checkedAt: new Date(),
-            latencyMs: Date.now() - started,
-            error: reachable ? null : suspended ? 'Service suspended' : 'Invalid health response'
-        };
-    } catch {
-        return { reachable: false, checkedAt: new Date(), latencyMs: Date.now() - started, error: 'Probe failed or timed out' };
-    }
 }
 
 app.get('/health/ready', async (req, res) => {
