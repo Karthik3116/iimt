@@ -11,34 +11,50 @@ application's JWT verification, rate limiting, middleware and route handlers.
 The database is stubbed and a synthetic 28-day workbook replaces Google.
 The script does not accept an external target.
 
+## Campus Wi-Fi limits
+
+Google sign-in permits 200 distinct verified college Google accounts per public
+IP in a rolling hour. Signing in again refreshes the existing account's slot.
+The server returns HTTP 429 and a Retry-After header for a new account when all
+slots are occupied. Existing sessions remain valid. Both Node deployments must
+use the same MongoDB database and JWT secret to share this limit.
+
+Each signed-in student gets 150 API requests per 15 minutes per Node process,
+shared across their sessions. Anonymous requests retain the IP limit. A separate
+guard blocks Google sign-in after 100 failed verifications per IP per hour on
+that process. The student and failed-attempt counters reset on process restart.
+
+Run `node --test server/studentLimits.test.js` for quota checks. Set
+`MONGO_LIMIT_TEST_PORT` to a disposable local MongoDB port to include the
+two-client admission test. It creates and removes its own temporary collection.
+
 ## Local reference run
 
-With a fresh shared IP quota, 50 of 51 simultaneous opens completed.
-Three requests returned HTTP 429. Other API activity consumes the same
-150-request quota per 15 minutes, so fewer users may complete on campus Wi-Fi.
+All 200 returning students on one simulated IP completed all three requests
+(600 successes, no HTTP 429 responses). The 95th percentile was 1,144 ms.
+This exercise uses existing student sessions and excludes Google verification.
 
 With separate simulated IPs, a warm timetable cache and fresh HTTP connections,
 the final run produced these results. Each level includes three bursts.
 
 | Simultaneous opens | Completed across bursts | Slowest burst p95 |
 |---:|---:|---:|
-| 5 | 15/15 | 38 ms |
-| 10 | 30/30 | 58 ms |
-| 25 | 75/75 | 124 ms |
-| 50 | 150/150 | 235 ms |
-| 75 | 225/225 | 316 ms |
-| 100 | 300/300 | 463 ms |
-| 150 | 450/450 | 577 ms |
-| 200 | 600/600 | 779 ms |
-| 300 | 900/900 | 1,088 ms |
-| 400 | 1,200/1,200 | 1,853 ms |
-| 500 | 1,500/1,500 | 2,239 ms |
+| 5 | 15/15 | 34 ms |
+| 10 | 30/30 | 49 ms |
+| 25 | 75/75 | 126 ms |
+| 50 | 150/150 | 244 ms |
+| 75 | 225/225 | 351 ms |
+| 100 | 300/300 | 518 ms |
+| 150 | 450/450 | 664 ms |
+| 200 | 600/600 | 876 ms |
+| 300 | 900/900 | 1,328 ms |
+| 400 | 1,200/1,200 | 1,755 ms |
+| 500 | 1,500/1,500 | 1,526 ms |
 
 The stop rule is any burst exceeding 2 seconds at the 95th percentile of
 successful opens or fewer than 99% of opens completing across the three bursts.
-The first miss was latency. The server did not crash. Earlier exploratory runs
-that reused connections had inconsistent transport failures at 75 and 300
-opens. The client and server share one machine, so these results include
+Neither threshold was crossed in this run. The client and server share one
+machine, so these results include
 load-generator overhead and cannot be used as a Render capacity rating.
 
 ## Measuring deployment capacity
@@ -55,4 +71,4 @@ concurrency in steps, holding each for five minutes. Record successful sessions,
 HTTP 429 and 5xx counts, p95 latency, CPU, memory, database wait time and
 load-generator saturation. Stop on a threshold miss. Repeat between the last
 passing and first failing levels and verify the highest passing level over a
-longer run. Report attendance separately because the relay serializes fetches.
+longer run. Report attendance separately because the relay has its own queue.

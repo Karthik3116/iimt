@@ -14,7 +14,8 @@ import AdminPortal from './Admin';
 import AttendanceTab from './AttendanceTab';
 import MessMenu from './MessMenu';
 import ElectivePicker, { ElectiveButton } from './ElectivePicker';
-import { scheduledDay, courseSummary } from './termThree';
+import AcademicSummary from './AcademicSummary';
+import { scheduledDay } from './termThree';
 import { createMenuSource } from './menuSource';
 import { getInjectedStyles } from './injectedStyles';
 import {
@@ -65,7 +66,6 @@ function StudentPortal() {
   const [cache, setCache] = useState({});
   const [scheduleData, setScheduleData] = useState([]);
   const [summarySource, setSummarySource] = useState(null);
-  const summaryData = courseSummary(summarySource, electives, elective);
 
   const [selectedDate, setSelectedDate] = useState('');
   const [minDate, setMinDate] = useState('');
@@ -350,7 +350,7 @@ function StudentPortal() {
   // }, []);
 
   const handleTabChange = (tab) => {
-    if (tab === 'mess' || activeTab === 'mess') {
+    if (tab === 'summary' || tab === 'mess' || activeTab === 'mess') {
       document.querySelector('.dashboard-layout')?.scrollTo(0, 0);
       document.querySelector('.main-content')?.scrollTo(0, 0);
     }
@@ -1827,7 +1827,7 @@ function StudentPortal() {
           </div>
         </aside>
 
-        <main className="main-content">
+        <main className={activeTab === 'summary' ? 'main-content summary-view' : 'main-content'}>
           {activeTab === 'mess' && <MessMenu source={menuSource} />}
           {needsSchedule && loading && (
             <div className="satisfying-loader-container">
@@ -1855,8 +1855,7 @@ function StudentPortal() {
           {(activeTab === 'attendance' || (needsSchedule && !loading && !error)) && (
             <>
               {/* --- 5-DAY FEATURE BANNER --- */}
-              {showFeatureBanner &&
-                activeTab !== 'attendance' && (
+              {showFeatureBanner && activeTab === 'timetable' && (
                   <div className="feature-banner fade-in">
                     <div className="feature-banner-header">
                       <h3 className="feature-banner-title">
@@ -2286,82 +2285,8 @@ function StudentPortal() {
               )}
 
               {activeTab === 'summary' && (
-                <>
-                  <div className="top-toolbar">
-                    <h2 className="view-title">
-                      Section {section}{' '}
-                      Academic Overview
-                    </h2>
-                  </div>
-
-                  <div className="elective-row">
-                    <strong>Term III · {summaryData.credits} credits</strong>
-                    {electiveButton}
-                  </div>
-                  {summaryData.headers.length >
-                  0 ? (
-                    <div
-                      className="table-container"
-                      style={{
-                        overflowX: 'auto'
-                      }}
-                    >
-                      <table
-                        className="erp-table"
-                        style={{
-                          minWidth: '900px'
-                        }}
-                      >
-                        <thead>
-                          <tr>
-                            {summaryData.headers.map(
-                              (header, idx) => (
-                                <th key={idx}>
-                                  {header}
-                                </th>
-                              )
-                            )}
-                          </tr>
-                        </thead>
-
-                        <tbody>
-                          {summaryData.rows.map(
-                            (row, rowIdx) => (
-                              <tr key={rowIdx}>
-                                {row.map(
-                                  (
-                                    cell,
-                                    cellIdx
-                                  ) => (
-                                    <td
-                                      key={
-                                        cellIdx
-                                      }
-                                    >
-                                      {cellIdx ===
-                                      0 ? (
-                                        <strong>
-                                          {cell}
-                                        </strong>
-                                      ) : (
-                                        cell
-                                      )}
-                                    </td>
-                                  )
-                                )}
-                              </tr>
-                            )
-                          )}
-                        </tbody>
-                        <tfoot><tr><td><strong>Total credits</strong></td><td><strong>{summaryData.credits}</strong></td><td colSpan={5} /></tr></tfoot>
-                      </table>
-                    </div>
-                  ) : (
-                    <div className="empty-state">
-                      No summary data available.
-                    </div>
-                  )}
-                </>
+                <AcademicSummary section={section} source={summarySource}
+                  electives={electives} choice={elective} electiveButton={electiveButton} />
               )}
             </>
           )}

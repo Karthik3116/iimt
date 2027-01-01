@@ -157,6 +157,19 @@ test('resolver 503 and preflight failure retry credential save once, then reuse 
   ]);
 });
 
+test('a student quota response does not probe or retry another backend', async t => {
+  const resolver = t.mock.method(globalThis, 'fetch', async () => Response.json({ active: 'primary' }));
+  const api = axios.create({ adapter: async config => {
+    throw Object.assign(new Error('Account limit'), {
+      config, response: { status: 429, data: { source: 'rate-limit' } }
+    });
+  } });
+  api.isCancel = axios.isCancel;
+  installRouting(api);
+  await assert.rejects(api.get(origins.primary + '/api/todos'), /Account limit/);
+  assert.equal(resolver.mock.callCount(), 1);
+});
+
 test('healthy server rate limit does not replay requests or switch', async t => {
   const urls = [];
   t.mock.method(globalThis, 'fetch', async url => {

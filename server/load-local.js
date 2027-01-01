@@ -15,14 +15,22 @@ async function fixture() {
     const mongoose = require('mongoose');
     const Excel = require('exceljs');
     const workbook = new Excel.Workbook();
-    const sheet = workbook.addWorksheet('Synthetic');
-    sheet.addRow(['Day and Date', 'Day', '09:00', '11:00', '14:00', '16:00']);
-    for (let i = 1; i <= 28; i++) {
-        sheet.addRow([i + ' Jan 2027', 'Day', 'Finance', 'Marketing', 'Economics', 'Strategy']);
+    const sheet = workbook.addWorksheet('Source');
+    for (const [index, section] of [...'ABCDEFG'].entries()) {
+        const col = 1 + index * 6;
+        sheet.getCell(1, col).value = 'Section-' + section;
+        sheet.getCell(2, col).value = 'Day and Date';
+        for (const [i, subject] of ['STR', 'MA', 'OM', 'RMD'].entries()) {
+            sheet.getCell(2, col + 2 + i).value = ['09:00', '11:00', '14:00', '16:00'][i];
+            for (let day = 1; day <= 28; day++) {
+                sheet.getCell(day + 2, col).value = new Date(Date.UTC(2027, 0, day));
+                sheet.getCell(day + 2, col + 2 + i).value = subject + ' [Test]';
+            }
+        }
     }
-    const data = Buffer.from(await workbook.xlsx.writeBuffer()).toString('base64');
     require('dotenv').config = () => ({});
-    require('axios').get = async () => ({ data });
+    const termThree = require('./termThree');
+    termThree.downloadTimetable = async () => termThree.parseTimetable(workbook);
     mongoose.connect = async () => {};
     const listen = express.application.listen;
     let app;
@@ -37,7 +45,7 @@ async function fixture() {
     mongoose.model('Todo').find = async () => [];
 
     // Give each synthetic user an independent test identity in the multi-network run.
-    // The shared-network run uses the app's unchanged IP limiter.
+    // The shared-network run leaves all requests on the same loopback IP.
     if (process.argv[2] === 'independent') {
         let next = 0;
         const identities = new Map();
@@ -106,9 +114,9 @@ async function measure(shared) {
             return { completed: successful.length, p95, errors };
         }
         if (shared) {
-            // One fresh 15-minute quota, including the initial cold cache read.
-            const result = await burst(51);
-            console.log('Shared IP, 51 simultaneous opens:', result);
+            const result = await burst(200);
+            console.log('Shared IP, 200 simultaneous opens:', result);
+            if (result.completed !== 200) throw Error('Shared network test failed');
             return;
         }
         if (!(await burst(1)).completed) throw Error('Warm-up failed');

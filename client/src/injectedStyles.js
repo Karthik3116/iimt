@@ -1603,46 +1603,6 @@ export const getInjectedStyles = (hasTasksToday) => `
       color: #eee;
     }
 
-    .subject-card {
-      background: white;
-      color: #333;
-      border-radius: 10px;
-      border: 1px solid #eee;
-      overflow: hidden;
-      transition: all 0.2s;
-    }
-
-    .subject-header {
-      padding: 1rem 1.2rem;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      cursor: pointer;
-      background: #fafafa;
-      border-bottom: 1px solid transparent;
-    }
-
-    .subject-header:hover { background: #f0f0f0; }
-    .subject-title { font-weight: 700; font-size: 0.95rem; flex: 1; color: #111; }
-
-    .subject-stats {
-      display: flex;
-      align-items: center;
-      gap: 15px;
-      font-size: 0.9rem;
-      color: #444;
-    }
-
-    .progress-bar {
-      width: 60px;
-      height: 6px;
-      background: #ddd;
-      border-radius: 3px;
-      overflow: hidden;
-    }
-
-    .progress-fill { height: 100%; border-radius: 3px; }
-
     .class-list {
       padding: 0 1.2rem;
       max-height: 0;

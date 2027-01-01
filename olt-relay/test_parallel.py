@@ -9,6 +9,33 @@ import app
 
 
 class ParallelDeliveryTest(unittest.TestCase):
+    def test_roster_only_and_zero_totals_are_pending(self):
+        for cols, values in [([], []), (['Attended', 'Total'], ['0', '0']),
+                             (['1', '2'], ['', '-'])]:
+            report = dict(headers=['Roll No', 'Student Name', *cols],
+                          row=['123', 'Fixture', *values])
+            self.assertEqual(app.format_report(report), app.not_started_result())
+
+    def test_marks_without_totals_and_nonstandard_reports(self):
+        report = dict(headers=['Roll', 'Name', '1', '2', '3'],
+                      row=['123', 'Fixture', 'P', 'A', ''])
+        result = app.format_report(report)
+        self.assertEqual(result['percentage'], '50.00')
+        self.assertEqual([c['status'] for c in result['classes']], ['P', 'A'])
+        report['row'][2] = '?'
+        self.assertTrue(app.format_report(report)['unreadable'])
+        result = app.format_report(dict(headers=['Roll', 'Name', 'Total', 'Attended', '%'],
+                                        row=['123', 'Fixture', '8', '7', '87.5']))
+        self.assertEqual(result['percentage'], '87.50')
+
+    def test_section_letter_is_not_an_absence_and_uncertain_counts_are_not_guessed(self):
+        report = dict(headers=['Roll', 'Name', 'Section'], row=['123', 'Fixture', 'A'])
+        self.assertEqual(app.format_report(report), app.not_started_result())
+        report['headers'][2] = 'Unrecognized'
+        self.assertTrue(app.format_report(report)['unreadable'])
+        report = dict(headers=['Roll', 'Name', '1', 'Total'], row=['123', 'Fixture', 'P', '2'])
+        self.assertTrue(app.format_report(report)['unreadable'])
+
     def test_cdp_timeout_only_retries_missing_subjects(self):
         subjects = app.TERMS['Term-II']
         hit = dict(headers=['Roll', 'Name', '1', 'Attended', 'Total'],
@@ -78,8 +105,54 @@ class ParallelBrowserTest(unittest.TestCase):
         self.assertIn('parallel_deadline', self.replay('stalled'))
         self.assertEqual(self.page.run_js('return window.stats.aborted'), 1)
 
+    def test_term_three_first_day_roster_seeds_parallel_and_reaches_elective(self):
+        page = self.page
+        subjects = app.TERMS['Term-III']
+        elective = app.Elective(code='MLC', group='B')
+        page.run_js(FIRST_DAY_JS, json.dumps(subjects + [app.ELECTIVES['MLC']]), app.OLT_PROGRAM)
+        step = "const location = new URL('https://olt.iimtrichy.ac.in/SubjectAttendance');" + app.STEP_JS
+        with patch.object(app.pool, 'checkout', return_value=nullcontext((page, True))), \
+             patch.object(app, 'login', return_value=(0, 0)), patch.object(app, 'open_attendance'), \
+             patch.object(app, 'STEP_JS', step), patch.object(app, 'REPORT_DEADLINE', 6), \
+             patch.object(app, 'PARALLEL_TIMEOUT', 2):
+            result = app.scrape_olt('123', 'fixture', 'A', 'Term-III', {}, elective)
+        reports = result['results']
+        self.assertEqual(len(reports), 8)
+        self.assertEqual(reports['Strategy'], app.not_started_result())
+        self.assertEqual(reports[subjects[1]], app.not_started_result())
+        self.assertEqual(reports[subjects[-1]]['attended'], 1)
+        self.assertEqual(reports['Managerial Computing']['percentage'], '0.00')
+        self.assertCountEqual(page.run_js('return window.requested'), subjects[1:])
+        self.assertEqual(page.run_js('return document.querySelector("select:last-of-type").value'), 'B')
+
 
 # Only synthetic HTML and an in-memory fetch implementation. No portal login.
+FIRST_DAY_JS = r"""
+const subjects = JSON.parse(arguments[0]);
+const select = (key, items, value) => '<select name="Selector.' + key + '">' +
+  items.map(s => '<option' + (s === value ? ' selected' : '') + '>' + s + '</option>').join('') + '</select>';
+const grid = mark => '<table id="GridViewAttendanceMerged"><tr><th>Roll No</th><th>Name</th>' +
+  (mark ? '<th>1<br>01-01-27<br>10:30</th>' : '') + '</tr><tr><td>123</td><td>Fixture</td>' +
+  (mark ? '<td>' + mark + '</td>' : '') + '</tr></table>';
+document.body.innerHTML = '<form id="attendanceForm">' + select('Program', [arguments[1]]) +
+  select('Term', ['Term-I', 'Term-II', 'Term-III'], 'Term-III') +
+  select('Subject', subjects) + select('Section', ['A', 'B']) + '</form><div id="report">' + grid('') + '</div>';
+document.querySelector('form').onchange = () => {
+  document.querySelector('#report').innerHTML = grid('A');
+};
+const rec = {step: 'Section', method: 'GET', url: 'https://fixture.invalid/attendance?Selector.Subject=Strategy&Selector.Section=A'};
+Object.defineProperty(window, 'sessionStorage', {
+  configurable: true, value: {getItem: () => JSON.stringify([rec])}
+});
+window.requested = [];
+window.fetch = async url => {
+  const subject = new URL(url).searchParams.get('Selector.Subject');
+  window.requested.push(subject);
+  return new Response(select('Subject', [subject]) + select('Section', ['A']) +
+    grid(subject === subjects.at(-2) ? 'P' : ''));
+};
+"""
+
 FIXTURE_JS = r"""
 const subjects = JSON.parse(arguments[0]), mode = arguments[1];
 const options = subjects.map(s => '<option>' + s + '</option>').join('');

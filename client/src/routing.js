@@ -67,6 +67,8 @@ export function installRouting(axios, base = origins.primary) {
     const config = error.config;
     const failed = config?.backend;
     if (config?.isLogin && error.response?.status < 500) throw error;
+    // A student hitting their own quota does not indicate a backend outage.
+    if (error.response?.status === 429 && error.response.data?.source === 'rate-limit') throw error;
     // Let Network Probe pause on its own rate limit without reporting an outage.
     if (config?.url?.endsWith('/api/admin/routing-status') && error.response?.status === 429) throw error;
     if (!failed || config.retried || ['olt-relay', 'mess-menu'].includes(error.response?.data?.source) || axios.isCancel(error) ||

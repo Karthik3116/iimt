@@ -32,6 +32,15 @@ function sample() {
     return parseTimetable(workbook);
 }
 
+test('attendance limits use the timetable credits for every Term III course and elective', async () => {
+    const { absenceInfo } = await import('../client/src/absenceLimits.js');
+    for (const course of [...core, ...electives]) {
+        const result = absenceInfo(course.name, { attended: 1, total: 1 });
+        assert.equal(result.credits, course.credits);
+        assert.equal(result.limit, Math.floor(course.credits));
+    }
+});
+
 test('Term III contains exactly the eleven OLT subjects and 18 student credits', () => {
     assert.equal(core.length, 7);
     assert.deepEqual(electives.map(c => c.code), ['FMII', 'MLC', 'MGA', 'SCP']);

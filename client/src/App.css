@@ -285,6 +285,16 @@ body {
 }
 
 /* Summary Table */
+.summary-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 20px;
+}
+.summary-heading .view-title { margin: 0; }
+.course-code, .code-key, .short-heading { display: none; }
+
 .table-container {
   background: var(--bg-surface);
   border: 1px solid var(--border-color);
@@ -295,29 +305,35 @@ body {
 .erp-table {
   width: 100%;
   border-collapse: collapse;
-  text-align: left;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
-.erp-table th {
+.erp-table thead th {
   background: rgba(0,0,0,0.2);
   color: var(--accent-gold);
   font-weight: 700;
   font-size: 0.85rem;
-  text-transform: uppercase;
-  padding: 1.25rem 1.5rem;
-  border-bottom: 1px solid var(--border-color);
 }
 
-.erp-table td {
-  padding: 1.25rem 1.5rem;
+.erp-table td, .erp-table th {
+  padding: 1rem .6rem;
   border-bottom: 1px solid var(--border-color);
-  color: var(--text-primary);
   font-size: 0.95rem;
-  font-weight: 500;
 }
+.erp-table th:first-child { text-align: left; padding-left: 1rem; }
+.erp-table tbody tr:nth-child(even) { background: #ffffff05; }
+.erp-table tbody tr:hover { background: #ffffff09; }
+.erp-table tbody td:last-child { font-weight: 700; }
+.erp-table tfoot { background: #0d1524; color: var(--accent-gold); font-weight: 700; }
+.erp-table tfoot :is(th, td) { border-bottom: 0; }
+.erp-table tfoot td:last-child { text-align: right; font-size: .8rem; color: #b7c4d7; font-weight: 500; }
 
-.erp-table tr:last-child td { border-bottom: none; }
-.erp-table tr:hover td { background: rgba(255, 255, 255, 0.03); }
+@media (max-width: 1140px) {
+  .long-heading { display: none; }
+  .short-heading { display: inline; }
+  .erp-table td, .erp-table th { padding-inline: .25rem; }
+}
 
 /* Utils */
 .loader { color: var(--accent-gold); font-weight: 600; margin-top: 2rem; }
@@ -333,4 +349,59 @@ body {
   .time-badge { width: 100%; margin-top: 0.5rem; }
   .class-details { padding-left: 0; border-left: none; border-top: 1px solid var(--border-color); padding-top: 1rem; width: 100%; flex-direction: column; align-items: flex-start; gap: 1rem; }
   .top-toolbar { flex-direction: column; align-items: flex-start; }
+}
+
+@media (max-width: 768px) {
+  .main-content.summary-view {
+    padding: 12px 10px;
+    padding-bottom: calc(90px + max(12px, env(safe-area-inset-bottom))) !important;
+  }
+  .summary-heading { margin: 0 2px 12px; gap: 5px; }
+  .summary-heading .view-title { font-size: clamp(14px, 4.2vw, 22px); line-height: 1.25; }
+  .summary-heading .elective-toggle {
+    padding: 8px;
+    gap: 4px;
+    font-size: clamp(11px, 3vw, 13px);
+    color: var(--accent-gold);
+    border-color: #e2c07366;
+    flex-shrink: 0;
+  }
+  .erp-table { table-layout: fixed; }
+  .erp-table td, .erp-table th {
+    padding: clamp(5px, 1dvh, 12px) 1px;
+    font-size: clamp(13px, 3.5vw, 15px);
+    line-height: 1.3;
+  }
+  .erp-table th:first-child { padding-left: 8px; width: 36%; }
+  .erp-table thead th { font-size: clamp(11px, 3vw, 13px); }
+  .erp-table thead th:nth-child(2) { width: 8%; }
+  .erp-table thead th:nth-child(3) { width: 13%; }
+  .erp-table thead th:nth-child(6) { width: 12%; }
+  .erp-table tfoot td:last-child { padding-right: 7px; font-size: clamp(11px, 2.9vw, 12px); }
+  .course-name { display: block; overflow-wrap: anywhere; font-size: clamp(12px, 3.25vw, 14px); }
+}
+
+@media (max-width: 359px), (max-width: 768px) and (max-height: 749px) {
+  .summary-heading { margin-bottom: 8px; }
+  .erp-table th:first-child { width: 26%; }
+  .erp-table thead th:nth-child(3) { width: 15%; }
+  .erp-table td, .erp-table th { padding-block: 6px; }
+  .erp-table tbody th:first-child { padding: 0; }
+  .course-name { display: none; }
+  .course-code {
+    display: block;
+    padding-left: 8px;
+    width: 100%;
+    min-height: clamp(30px, 5.4dvh, 40px);
+    font: inherit;
+    cursor: pointer;
+    text-align: left;
+    background: transparent;
+    border: none;
+    color: inherit;
+    text-decoration: underline dotted #94a3b8;
+    text-underline-offset: 3px;
+  }
+  .course-code[aria-pressed="true"] { color: var(--accent-gold); }
+  .code-key { display: block; margin: 8px; font-size: .8rem; color: #c0cee0; }
 }

@@ -334,12 +334,12 @@ def login(page, username: str, password: str, warm: bool) -> tuple[float, float]
 # ============================================================
 # JS: DROPDOWN STEPPER WITH REQUEST RECORDER
 # ============================================================
-EMPTY_REPORT_JS = r"""
+REPORT_JS = r"""
 // OLT puts "No Data" either under the form or in a merged table cell.
 const emptyReportMarker = (doc, grid) => {
   const empty = text => /^no\s+(?:data|records|attendance)(?:\s+(?:found|available))?[.!]?$/i.test(text.trim());
   // Don't let a separate message override a report with actual class rows.
-  if (grid && [...grid.rows].some(r => r.cells.length >= 4 && r.querySelector('td') &&
+  if (grid && [...grid.rows].some(r => r.cells.length >= 2 && r.querySelector('td') &&
       !/roll/i.test(r.cells[0].textContent))) return false;
   if (doc === document) {
     if (!doc.body.innerText.split(/\r?\n/).some(empty)) return null;
@@ -355,6 +355,29 @@ const emptyReportMarker = (doc, grid) => {
     !el.children.length && empty(el.textContent) &&
     !el.closest('[hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"]'));
   return el?.firstChild;
+};
+
+// At the start of a term the portal can return the class roster with
+// no Attended/Total columns. Once the requested row and header are present,
+// let format_report interpret them, including for parallel HTML responses.
+const readGrid = (grid, roll) => {
+  const norm = value => value.replace(/\s+/g, ' ').trim();
+  const rawRows = [...grid.rows];
+  const rows = rawRows.map(r => [...r.cells].map(c => norm(c.textContent)));
+  const row = rows.find(r => r[0] === roll);
+  if (!row) {
+    if (rows.some(r => /roll/i.test(r[0]) && /total/i.test(r.at(-1))) &&
+        rows.some(r => /^\d+$/.test(r[0]))) return { unmatched: true };
+    return { wait: true, reason: 'student_row' };
+  }
+  const idx = rows.findIndex(r => r.length === row.length && /roll/i.test(r[0]));
+  if (idx < 0 || row.length < 2) return { wait: true, reason: 'header' };
+  const headerParts = [...rawRows[idx].cells].map(cell => {
+    const clone = cell.cloneNode(true);
+    clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+    return clone.textContent.split(/\r?\n/).map(norm).filter(Boolean);
+  });
+  return { headers: rows[idx], headerParts, row };
 };
 """
 
@@ -466,7 +489,7 @@ const installRecorder = () => {
   };
 };
 
-""" + EMPTY_REPORT_JS + r"""
+""" + REPORT_JS + r"""
 const norm = v => String(v || '').replace(/\s+/g, ' ').trim();
 const clean = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const loose = v => clean(v).replace(/s/g, '');
@@ -487,15 +510,6 @@ const findOpt = (sel, wanted) => {
     opts.find(o => loose(o.text) === loose(wanted) || loose(o.value) === loose(wanted)) ||
     opts.find(o => namesMatch(o.text, wanted))
   );
-};
-
-const cellParts = cell => {
-  const clone = cell.cloneNode(true);
-  clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
-  return (clone.textContent || '')
-    .split(/\r?\n/)
-    .map(s => norm(s))
-    .filter(Boolean);
 };
 
 const waitFor = reason => ({ wait: true, reason });
@@ -572,30 +586,12 @@ if (!grid || grid.rows.length < 2) return waitFor(empty ? 'previous_message' : '
 
 if (old && old[0] === grid && old[1] === grid.innerHTML) return waitFor('previous_table');
 
-const rawRows = [...grid.rows];
-const rows = rawRows.map(r => [...r.cells].map(c => norm(c.textContent)));
-const rowIdx = rows.findIndex(r => r[0] === roll);
-if (rowIdx === -1) {
-  if (rows.some(r => /roll/i.test(r[0]) && /total/i.test(r.at(-1))) &&
-      rows.some(r => /^\d+$/.test(r[0]))) return { unmatched: true };
-  return waitFor('student_row');
-}
-const row = rows[rowIdx];
-
-const hdrIdx = rows.findIndex(r => r.length === row.length && /roll/i.test(r[0]));
-if (hdrIdx === -1) return waitFor('header');
-const headers = rows[hdrIdx];
-if (!/attended/i.test(headers[headers.length - 2]) || !/total/i.test(headers[headers.length - 1])) {
-  return waitFor('totals');
-}
-
-const headerParts = [...rawRows[hdrIdx].cells].map(cellParts);
+const report = readGrid(grid, roll);
+if (!report.row) return report;
 const subjField = field('Subject');
 const secField = field('Section');
 return {
-  headers,
-  headerParts,
-  row,
+  ...report,
   subject: selected(subjField),
   section: selected(secField),
   subjectValue: subjField?.value || '',
@@ -624,7 +620,7 @@ PARALLEL_REPLAY_FN = r"""({ subjects, section, roll, firstSubjVal, firstSecVal, 
   }
 
   async function run() {
-""" + EMPTY_REPORT_JS + r"""
+""" + REPORT_JS + r"""
     const norm = v => String(v || '').replace(/\s+/g, ' ').trim();
     const clean = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     const loose = v => clean(v).replace(/s/g, '');
@@ -653,12 +649,6 @@ PARALLEL_REPLAY_FN = r"""({ subjects, section, roll, firstSubjVal, firstSecVal, 
       return norm(opt?.text);
     };
 
-    const cellParts = cell => {
-      const clone = cell.cloneNode(true);
-      clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
-      return (clone.textContent || '').split(/\r?\n/).map(s => norm(s)).filter(Boolean);
-    };
-
     const extractHtml = (text, wantedSubj) => {
       if (!text || !/GridViewAttendanceMerged|no\s+(data|records|attendance)/i.test(text)) return null;
       const doc = new DOMParser().parseFromString(text, 'text/html');
@@ -669,31 +659,21 @@ PARALLEL_REPLAY_FN = r"""({ subjects, section, roll, firstSubjVal, firstSecVal, 
       const subj = subjSel ? selectedText(subjSel) : wantedSubj;
       const sec = secSel ? selectedText(secSel) : section;
       if (subjSel && subj && !namesMatch(subj, wantedSubj)) return null;
-      if (secSel && sec && !namesMatch(sec, section)) return null;
+      const sectionMatches = clean(sec).replace(/^(section|sec|group|grp)/, '') === clean(section);
+      if (secSel && !sectionMatches) return null;
 
       // A subject-only response can be an intermediate form with no section.
       // Fall back to the live page unless both requested filters are confirmed.
-      if (clean(selectedText(subjSel)) === clean(wantedSubj) &&
-          clean(selectedText(secSel)) === clean(section) && emptyReportMarker(doc, grid)) {
+      const filtersConfirmed = subjSel && secSel && clean(subj) === clean(wantedSubj) && sectionMatches;
+      if (filtersConfirmed && emptyReportMarker(doc, grid)) {
         return { notStarted: true };
       }
       if (!grid || grid.rows.length < 2) return null;
 
-      const rawRows = [...grid.rows];
-      const rows = rawRows.map(r => [...r.cells].map(c => norm(c.textContent)));
-      const rowIdx = rows.findIndex(r => r[0] === roll);
-      if (rowIdx === -1) return null;
-      const row = rows[rowIdx];
-
-      const hdrIdx = rows.findIndex(r => r.length === row.length && /roll/i.test(r[0]));
-      if (hdrIdx === -1) return null;
-      const headers = rows[hdrIdx];
-      if (!/attended/i.test(headers[headers.length - 2]) || !/total/i.test(headers[headers.length - 1])) {
-        return null;
-      }
-
-      const headerParts = [...rawRows[hdrIdx].cells].map(cellParts);
-      return { headers, headerParts, row, subject: subj || wantedSubj, section: sec || section };
+      const report = readGrid(grid, roll);
+      if (!report.row) return null;
+      if (!filtersConfirmed && report.row.length === 2) return null;
+      return { ...report, subject: subj || wantedSubj, section: sec || section };
     };
 
     const extractTokens = (text) => {
@@ -1047,11 +1027,6 @@ def not_started_result() -> dict:
     }
 
 
-def parse_integer(value) -> int:
-    m = re.match(r"^\s*[+-]?\d+", str(value or ""))
-    return int(m.group()) if m else 0
-
-
 def parse_class_header(parts: list) -> dict:
     if len(parts) >= 3:
         return {"class": parts[0], "date": parts[1], "time": parts[2]}
@@ -1073,27 +1048,52 @@ def format_report(report: dict) -> dict:
     header_parts = report.get("headerParts") or [[h] for h in headers]
     row = report["row"]
 
-    if len(row) < 4 or len(headers) != len(row):
+    unreadable = {**not_started_result(), "notStarted": False, "unreadable": True}
+    if len(row) < 2 or len(headers) != len(row) or len(header_parts) != len(row):
+        return unreadable
+
+    # After roll and name, OLT may have no columns yet, individual marks,
+    # or marks with summary columns. Never treat the last two marks as totals.
+    labels = [str(h).lower().strip() for h in headers]
+    columns = [i for i in range(2, len(headers)) if not re.search(r"section|group", labels[i])]
+    attended_col = next((i for i in columns if "attended" in labels[i] or "present" in labels[i]), None)
+    total_col = next((i for i in columns if "total" in labels[i] and i != attended_col), None)
+    sessions = [i for i in columns if i not in (attended_col, total_col)
+                and not re.search(r"percent|%|absent", labels[i])]
+    cells = [str(value).strip() for value in row]
+    if all(re.fullmatch(r"(?:[-–—]|0+(?:\.0+)?%?|n/?a)?", cells[i], re.I) for i in columns):
         return not_started_result()
 
-    class_headers = header_parts[2:-2]
-    if not class_headers:
-        return not_started_result()
+    marks = {"p": "P", "present": "P", "a": "A", "absent": "A"}
+    if attended_col is not None and total_col is not None:
+        if not all(cells[i].isdecimal() for i in (attended_col, total_col)):
+            return unreadable
+        attended, total = int(cells[attended_col]), int(cells[total_col])
+        if total <= 0 or attended > total:
+            return unreadable
+    else:
+        # Without totals only count explicit marks. Blank future sessions
+        # are not absences, and unfamiliar values must not become zeroes.
+        sessions = [i for i in sessions if cells[i] not in ("", "-", "–", "—")]
+        if not sessions or any(cells[i].lower() not in marks or
+                               not re.search(r"\d|class|session|attendance", labels[i]) for i in sessions):
+            return unreadable
+        total = len(sessions)
+        attended = sum(marks[cells[i].lower()] == "P" for i in sessions)
+        for col, count in ((attended_col, attended), (total_col, total)):
+            if col is not None and cells[col] and cells[col] != str(count):
+                return unreadable
 
-    attendance_values = []
-    for parts, status in zip(class_headers, row[2:-2]):
-        info = parse_class_header(parts)
-        attendance_values.append({**info, "status": str(status or "").strip()})
-
-    attended = parse_integer(row[-2])
-    total = parse_integer(row[-1])
-    percentage = f"{(attended / total) * 100:.2f}" if total else None
+    attendance_values = [
+        {**parse_class_header(header_parts[i]), "status": marks.get(cells[i].lower(), cells[i])}
+        for i in sessions
+    ]
 
     return {
         "classes": attendance_values,
         "attended": attended,
         "total": total,
-        "percentage": percentage,
+        "percentage": f"{(attended / total) * 100:.2f}",
     }
 
 

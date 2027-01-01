@@ -4,6 +4,7 @@ const cors = require('cors');
 const axios = require('axios');
 const { createOltRelay, isHealthyRelay } = require('./oltRelay');
 const { createMenuHandler } = require('./messMenu');
+const { apiLimits, admitGoogleAccount } = require('./studentLimits');
 const { core, electives, validElective, upcomingAttendance, downloadTimetable } = require('./termThree');
 const mongoose = require('mongoose');
 const { OAuth2Client } = require('google-auth-library');
@@ -63,20 +64,8 @@ app.use((req, res, next) => {
     return xssMiddleware(req, res, next);
 });
 
-const globalLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 150,
-    message: { error: "Too many requests from this IP, please try again after 15 minutes." },
-    standardHeaders: true,
-    legacyHeaders: false,
-});
-app.use('/api', globalLimiter);
-
-const googleLoginLimiter = rateLimit({
-    windowMs: 60 * 60 * 1000,
-    max: 100,
-    message: { error: "Too many Google login attempts from this IP, please try again after an hour." }
-});
+const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_do_not_use_in_prod';
+app.use('/api', apiLimits(JWT_SECRET));
 
 const strictLimiter = rateLimit({
     windowMs: 60 * 60 * 1000,
@@ -243,6 +232,12 @@ const userSchema = new mongoose.Schema({
 });
 const User = mongoose.model('User', userSchema);
 
+const GoogleLoginWindow = mongoose.model('GoogleLoginWindow', new mongoose.Schema({
+    _id: String,
+    accounts: [{ _id: false, key: String, until: Date }],
+    expiresAt: { type: Date, expires: 0 }
+}));
+
 const feedbackSchema = new mongoose.Schema({
     userEmail: String,
     userName: String,
@@ -374,7 +369,6 @@ function parseProxyConfig(proxyUrl) {
 // --- 2. GOOGLE AUTH SETUP ---
 const GOOGLE_CLIENT_ID = '22723173918-29qq25jdlpd7kmoeuk8682p0if6vm4gb.apps.googleusercontent.com';
 const client = new OAuth2Client(GOOGLE_CLIENT_ID);
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_do_not_use_in_prod';
 
 // --- AUTHENTICATION & TRAFFIC MIDDLEWARE ---
 app.use((req, res, next) => {
@@ -389,15 +383,12 @@ const authenticateUser = (req, res, next) => {
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
         return res.status(401).json({ error: 'Unauthorized Access.' });
     }
-    const token = authHeader.split(' ')[1];
-    try {
-        const decoded = jwt.verify(token, JWT_SECRET);
-        req.user = decoded;
-        User.findByIdAndUpdate(decoded.id, { lastActive: new Date() }).catch(() => {});
-        next();
-    } catch (error) {
+    // apiLimits has already verified the session before assigning its quota.
+    if (!req.user) {
         return res.status(401).json({ error: 'Unauthorized: Invalid or expired token.' });
     }
+    User.findByIdAndUpdate(req.user.id, { lastActive: new Date() }).catch(() => {});
+    next();
 };
 
 // --- 3. AUTHENTICATION & CORE ROUTES ---
@@ -405,31 +396,41 @@ app.get("/", async (req, res) => {
     return res.json("Backend is running blazingly fast 🚀");
 });
 
-app.post('/api/auth/google', googleLoginLimiter, async (req, res) => {
-    const { token } = req.body;
+app.post('/api/auth/google', async (req, res) => {
+    let payload;
     try {
         const ticket = await client.verifyIdToken({
-            idToken: token,
+            idToken: req.body?.token,
             audience: GOOGLE_CLIENT_ID,
         });
-        const payload = ticket.getPayload();
-        const { email, name, picture } = payload;
-
-        if (!email.endsWith('@iimtrichy.ac.in')) {
-            return res.status(403).json({ error: 'Access denied. Please use your @iimtrichy.ac.in email.' });
+        payload = ticket.getPayload();
+    } catch {
+        return res.status(401).json({ error: 'Invalid or expired Google token' });
+    }
+    const { sub, email, name, picture } = payload || {};
+    if (!sub || !email?.endsWith('@iimtrichy.ac.in')) {
+        return res.status(403).json({ error: 'Access denied. Please use your @iimtrichy.ac.in email.' });
+    }
+    try {
+        const { allowed, nextExpiry } = await admitGoogleAccount(GoogleLoginWindow.collection, JWT_SECRET, req.ip, sub);
+        if (!allowed) {
+            const seconds = Math.max(1, Math.ceil((nextExpiry - Date.now()) / 1000));
+            res.set('Retry-After', String(seconds));
+            return res.status(429).json({
+                error: `200 different accounts have signed in on this network in the last hour. Try again in ${Math.ceil(seconds / 60)} min.`
+            });
         }
 
-        let user = await User.findOne({ email });
-        if (!user) {
-            user = new User({ name, email, picture, lastActive: new Date() });
-            await user.save();
-            console.log(`New user registered: ${email}`);
-            AnalyticsEvent.create({ userEmail: email, eventType: 'auth', eventName: 'new_signup' }).catch(() => {});
-        } else {
-            user.lastActive = new Date();
-            await user.save();
-            AnalyticsEvent.create({ userEmail: email, eventType: 'auth', eventName: 'app_opened' }).catch(() => {});
-        }
+        // Two tabs may finish the same student's first sign-in together.
+        const { value: user, lastErrorObject } = await User.findOneAndUpdate(
+            { email },
+            { $setOnInsert: { name, picture }, $set: { lastActive: new Date() } },
+            { upsert: true, returnDocument: 'after', includeResultMetadata: true }
+        );
+        AnalyticsEvent.create({
+            userEmail: email, eventType: 'auth',
+            eventName: lastErrorObject.updatedExisting ? 'app_opened' : 'new_signup'
+        }).catch(() => {});
 
         const sessionToken = jwt.sign(
             { id: user._id, email: user.email, name: user.name },
@@ -443,8 +444,8 @@ app.post('/api/auth/google', googleLoginLimiter, async (req, res) => {
 
         res.json({ message: 'Login successful', user: userObj, token: sessionToken });
     } catch (error) {
-        console.error('Auth Error:', error);
-        res.status(401).json({ error: 'Invalid or expired Google token' });
+        console.error('Sign-in storage error:', error.name, error.code);
+        res.status(503).json({ error: 'Could not complete sign-in. Please try again shortly.' });
     }
 });
 

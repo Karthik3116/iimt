@@ -1,7 +1,9 @@
 import { useState, useEffect } from 'react';
 import { ClipboardCheck, AlertCircle, RefreshCw, ChevronUp, ChevronDown } from 'lucide-react';
 import CredentialForm from './CredentialForm';
+import { absenceInfo } from './absenceLimits';
 import { trackEvent } from './config';
+import './attendance.css';
 
 const OLT_URL = 'https://olt.iimtrichy.ac.in/SubjectAttendance';
 
@@ -221,7 +223,7 @@ function AttendanceTab({
 
   const subjects = Object.values(attendanceData);
   subjects.forEach(sub => {
-    if (sub.notStarted) return;
+    if (sub.notStarted || sub.timedOut || sub.unmatched || sub.unreadable) return;
     overallAttended += sub.attended;
     overallTotal += sub.total;
   });
@@ -233,9 +235,10 @@ function AttendanceTab({
     sub.notStarted === true && !sub.total && !sub.classes?.length
   );
   const timedOut = subjects.filter(sub => sub.timedOut).length;
+  const unreadable = subjects.some(sub => sub.unreadable);
   const sectionMismatch = attendanceFetchedSection && attendanceFetchedSection !== section;
 
-  if (!allPending && !timedOut && overallTotal === 0) {
+  if (!allPending && !timedOut && !unreadable && overallTotal === 0) {
     return (
       <div className="attendance-container">
         <div className="creds-card mismatch-card">
@@ -280,13 +283,12 @@ function AttendanceTab({
   }
 
   return (
-    <div className="attendance-container">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '10px' }}>
-        <h2 className="view-title" style={{ margin: 0 }}>Attendance Overview</h2>
-        {term === 'Term-III' && electiveButton}
-
-        <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+    <div className="attendance-container attendance-results">
+      <header className="attendance-heading">
+        <h2 className="view-title">Attendance Overview</h2>
+        <div className="attendance-filters">
           <select
+            aria-label="Attendance term"
             value={term}
             onChange={(e) => {
               setTerm(e.target.value);
@@ -300,17 +302,13 @@ function AttendanceTab({
             <option value="Term-II">Term-II</option>
             <option value="Term-III">Term-III</option>
           </select>
-
-          <button
-            onClick={fetchAttendance}
-            className="nav-btn"
-            style={{ margin: 0, padding: '8px 12px', border: '1px solid #ddd' }}
-          >
-            <RefreshCw size={14} />
-            Sync
-          </button>
+          {term === 'Term-III' && electiveButton}
         </div>
-      </div>
+        <button type="button" onClick={fetchAttendance} className="nav-btn">
+          <RefreshCw size={14} />
+          Sync
+        </button>
+      </header>
 
       {errorNotice}
       {attendanceError && (
@@ -329,6 +327,8 @@ function AttendanceTab({
         </div>
       )}
 
+      {unreadable && <AttendanceError message="Some OLT reports had an unfamiliar format. Those subjects are excluded from the totals." />}
+
       {allPending ? (
         <div className="attendance-summary-card" role="status" style={{ justifyContent: 'start', gap: 14, padding: '1.2rem' }}>
           <ClipboardCheck size={30} color="var(--accent-gold)" style={{ flexShrink: 0 }} />
@@ -341,7 +341,7 @@ function AttendanceTab({
                 : 'No attendance published yet'}
             </strong>
             <p style={{ margin: '6px 0 0', color: '#ddd', fontSize: '0.88rem', lineHeight: 1.5 }}>
-              Tap Sync after your first class to check for attendance on OLT.
+              Tap Sync once your instructors publish attendance on OLT.
             </p>
           </div>
         </div>
@@ -360,48 +360,68 @@ function AttendanceTab({
         </div>
       )}
 
+      <p className="absence-key">
+        <strong>Absent / allowed</strong> shows missed 90-minute sessions against the limit
+        for exceptional absences before a grade penalty.
+      </p>
       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-        {Object.entries(attendanceData || {}).map(([subject, data], idx) => {
+        {Object.entries(attendanceData || {}).map(([subject, data]) => {
           const isExp = expandedSubject === subject;
-          const noClasses = data.notStarted || (!data.total && !data.classes?.length);
+          const noClasses = data.notStarted || data.unreadable || data.timedOut || data.unmatched || !data.total;
+          const absence = absenceInfo(subject, data);
           const pct = parseFloat(data.percentage) || 0;
-          const color = pct >= 80 ? '#4caf50' : pct >= 75 ? '#faad14' : '#ff4d4f';
 
           return (
-            <div key={idx} className="subject-card">
-              <div
+            <div key={subject} className="subject-card">
+              <button
+                type="button"
+                aria-expanded={isExp}
                 className="subject-header"
                 onClick={() => {
                   setExpandedSubject(isExp ? null : subject);
                   trackEvent('action', isExp ? 'collapse_attendance' : 'expand_attendance');
                 }}
               >
-                <div className="subject-title">{subject}</div>
+                <span className="subject-title">
+                  {subject}
+                  {absence && (
+                    <small>{absence.credits} {absence.credits === 1 ? 'credit' : 'credits'}</small>
+                  )}
+                </span>
 
-                <div className="subject-stats">
+                <span className="subject-stats">
                   {noClasses ? (
                     <span style={{
                       color: '#535a63', fontWeight: 'bold', fontSize: '0.85rem', whiteSpace: 'nowrap',
                       background: 'rgba(154,160,166,0.15)', padding: '4px 10px', borderRadius: '999px'
                     }}>
-                      {data.timedOut ? 'Timed out' : data.unmatched ? 'No match' : 'Not started'}
+                      {data.timedOut ? 'Timed out' : data.unmatched ? 'No match'
+                        : data.unreadable ? 'Check OLT' : 'Not published'}
                     </span>
                   ) : (
                     <>
-                      <span style={{ fontWeight: 'bold', color: '#444' }}>{data.attended}/{data.total}</span>
-                      <div className="progress-bar">
-                        <div className="progress-fill" style={{ width: `${pct}%`, background: color }} />
-                      </div>
-                      <span style={{ color, fontWeight: 'bold', width: '45px', textAlign: 'right' }}>
-                        {data.percentage}%
+                      <strong>{data.attended}/{data.total} present</strong>
+                      <span className="progress-bar">
+                        <span className="progress-fill" style={{ width: `${pct}%` }} />
                       </span>
+                      <strong>{pct}%</strong>
                     </>
                   )}
-                  {isExp ? <ChevronUp size={16} color="#888" /> : <ChevronDown size={16} color="#888" />}
-                </div>
-              </div>
+                </span>
+                {absence && (
+                  <span className={`absence-status ${absence.state}`}>
+                    <strong className="absence-badge"
+                      aria-label={`${absence.missed ?? 'Unknown'} absent, ${absence.limit} allowed`}>
+                      {absence.missed ?? '—'}/{absence.limit}
+                    </strong>
+                    <span>{absence.state === 'over' ? 'Over limit' : absence.state === 'limit' ? 'At limit'
+                      : absence.state === 'warning' ? 'One left' : 'Absent / allowed'}</span>
+                  </span>
+                )}
+                {isExp ? <ChevronUp size={16} color="#666" /> : <ChevronDown size={16} color="#666" />}
+              </button>
 
-              <div className={`class-list ${isExp ? 'expanded' : ''}`}>
+              <div className={`class-list ${isExp ? 'expanded' : ''}`} aria-hidden={!isExp}>
                 {(data.classes || []).map((cls, cIdx) => (
                   <div key={cIdx} className="class-row">
                     <span style={{ width: '40px' }}>{cls.class}</span>
@@ -414,6 +434,7 @@ function AttendanceTab({
                 {(data.classes || []).length === 0 && (
                   <div style={{ textAlign: 'center', color: '#888', padding: '10px' }}>
                     {data.timedOut ? 'OLT took too long. Tap Sync to try again.'
+                      : data.unreadable ? 'Check this subject directly in OLT.'
                       : data.unmatched ? 'Your roll number was not listed for this subject.'
                         : noClasses ? 'No attendance published for this subject yet.' : 'No records found.'}
                   </div>
