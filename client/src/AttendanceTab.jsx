@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { ClipboardCheck, AlertCircle, RefreshCw, ChevronUp, ChevronDown } from 'lucide-react';
 import CredentialForm from './CredentialForm';
 import { absenceInfo } from './absenceLimits';
+import { createTriviaDeck, readingTimeMs } from './attendanceTrivia';
 import { trackEvent } from './config';
 import './attendance.css';
 
@@ -43,40 +44,19 @@ const STAGES = [
   { at: 80, text: 'Putting it all together…' }
 ];
 
-// safe-mode excludes jokes flagged as offensive and the Dark category
-const JOKE_URL = 'https://v2.jokeapi.dev/joke/Programming,Misc,Pun?safe-mode&amount=10';
-
-// Shown until the API responds, or if it fails
-const FALLBACK_JOKES = [
-  'Why do programmers prefer dark mode? Because light attracts bugs.',
-  'I would tell you a UDP joke, but you might not get it.',
-  'Why did the student eat his homework? The teacher said it was a piece of cake.'
-];
-
-function useJokes() {
-  const [jokes, setJokes] = useState(FALLBACK_JOKES);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    fetch(JOKE_URL, { signal: controller.signal })
-      .then(res => (res.ok ? res.json() : Promise.reject(res.status)))
-      .then(data => {
-        const list = (data.jokes || []).map(j =>
-          j.type === 'single' ? j.joke : `${j.setup}\n${j.delivery}`
-        );
-        if (list.length) setJokes(list);
-      })
-      .catch(() => {}); // keep the fallback jokes
-    return () => controller.abort();
-  }, []);
-
-  return jokes;
-}
+// Continue where the last fetch left off, even on quick responses.
+const triviaDeck = createTriviaDeck();
 
 function AttendanceLoading() {
   const [progress, setProgress] = useState(6);
   const [ticks, setTicks] = useState(0);
-  const jokes = useJokes();
+  const [trivia, setTrivia] = useState(triviaDeck.peek);
+
+  useEffect(() => {
+    triviaDeck.markShown(trivia);
+    const timer = setTimeout(() => setTrivia(triviaDeck.peek()), readingTimeMs(trivia));
+    return () => clearTimeout(timer);
+  }, [trivia]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -89,8 +69,6 @@ function AttendanceLoading() {
 
   const seconds = ticks / 4;
   const stage = [...STAGES].reverse().find(s => progress >= s.at).text;
-  // Move to the next joke every 5 seconds
-  const joke = jokes[Math.floor(seconds / 11) % jokes.length];
 
   return (
     <div role="status" style={{ maxWidth: 360, margin: '3rem auto', padding: '0 16px', textAlign: 'center' }}>
@@ -112,8 +90,8 @@ function AttendanceLoading() {
         <div className="att-fill" style={{ width: `${progress}%`, height: '100%', borderRadius: 999, background: 'var(--accent-gold)' }} />
       </div>
 
-      <p aria-live="off" style={{ marginTop: 14, fontSize: '0.9rem', minHeight: '6em', whiteSpace: 'pre-line' }}>
-        {joke}
+      <p aria-live="off" style={{ marginTop: 14, fontSize: '0.9rem', minHeight: '6em', textWrap: 'balance' }}>
+        {trivia}
       </p>
 
       {seconds >= 25 && (
