@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const { createOltRelay } = require('./oltRelay');
+const { createWatcherSchedule } = require('./watcherSchedule');
 const { probeEndpoint } = require('./networkProbe');
 const { createMenuHandler } = require('./messMenu');
 const { apiLimits, admitGoogleAccount } = require('./studentLimits');
@@ -1137,10 +1138,7 @@ const MHE_WATCH_WELCOME_ENABLED = process.env.MHE_WATCH_NOTIFY_FIRST_RUN !== 'fa
 
 const MHE_WATCH_INTERVAL_MIN = Math.max(5, parseInt(process.env.MHE_WATCH_INTERVAL_MIN || '30', 10) || 30);
 const MHE_WATCH_INTERVAL_MS = MHE_WATCH_INTERVAL_MIN * 60 * 1000;
-const MHE_WATCH_BUSY_RETRY_MS = 5 * 60 * 1000;
-const MHE_WATCH_INITIAL_DELAY_MS = 90 * 1000;
 const MHE_WATCH_FAILURE_ALERT_AFTER = 5;
-const MHE_WATCH_RETRY_AFTER_FAIL_MS = 10 * 60 * 1000;
 
 let mheWatchConsecutiveFailures = 0;
 let mheWatchFailureAlertSent = false;
@@ -1152,8 +1150,7 @@ const mheWatchStatus = {
     lastOutcome: 'never',
     lastTrigger: null,
     lastDurationMs: null,
-    lastError: null,
-    nextRunAt: null
+    lastError: null
 };
 
 const MHE_WATCH_SNAPSHOT_KEY = `mhe-watch:${MHE_WATCH_SECTION_ID}`;
@@ -1705,36 +1702,37 @@ async function executeMheWatcherRun(trigger = 'schedule', opts = {}) {
     return outcome;
 }
 
-const runMheWatcherDaemon = async () => {
-    let nextDelay = MHE_WATCH_INTERVAL_MS;
+const watcherBlock = !MHE_WATCH_USERNAME || !MHE_WATCH_PASSWORD || !MHE_WATCH_SECTION_ID
+    ? 'Configure the watcher username, password and section ID on this backend.'
+    : !backendRole && !MHE_WATCH_ENABLED ? 'Scheduling is disabled on this standalone server.' : null;
+
+const watcherSchedule = createWatcherSchedule({
+    store: () => mongoose.connection.db.collection('watcherSettings'),
+    isActive: isActiveBackend,
+    run: () => executeMheWatcherRun('schedule'),
+    defaultEnabled: MHE_WATCH_ENABLED,
+    intervalMs: MHE_WATCH_INTERVAL_MS
+});
+
+async function startMheWatcher() {
+    if (watcherBlock) return console.log('[MHE-Watch]', watcherBlock);
     try {
-        if (!await isActiveBackend()) return;
-        const outcome = await executeMheWatcherRun('schedule');
-        if (outcome === 'busy') nextDelay = MHE_WATCH_BUSY_RETRY_MS;
-        else if (outcome === 'failed') nextDelay = MHE_WATCH_RETRY_AFTER_FAIL_MS;
-    } catch (e) {
-        console.error('[MHE-Watch] Daemon error:', e.message);
-    } finally {
-        mheWatchStatus.nextRunAt = new Date(Date.now() + nextDelay).toISOString();
-        console.log(`[MHE-Watch] Next run in ${Math.round(nextDelay / 60000)} min.`);
-        setTimeout(runMheWatcherDaemon, nextDelay);
+        if (await isActiveBackend() && (await watcherSchedule.read()).enabled) verifyMailProvider();
+    } catch (error) {
+        console.error('[MHE-Watch] Startup check failed:', error.message);
     }
-};
-
-function startMheWatcher() {
-    if (!MHE_WATCH_ENABLED) {
-        console.log('[MHE-Watch] Disabled via MHE_WATCH_ENABLED=false');
-        return;
-    }
-    if (!MHE_WATCH_USERNAME || !MHE_WATCH_PASSWORD || !MHE_WATCH_SECTION_ID) {
-        console.log('[MHE-Watch] Not started: set MHE_WATCH_USERNAME, MHE_WATCH_PASSWORD and MHE_WATCH_SECTION_ID env vars.');
-        return;
-    }
-    console.log(`[MHE-Watch] Enabled. Mail provider: ${mheMailProviderName()}. First run in ${MHE_WATCH_INITIAL_DELAY_MS / 1000}s, then every ${MHE_WATCH_INTERVAL_MIN} min. Recipients: ${MHE_WATCH_RECIPIENTS.join(', ')}`);
-    mheWatchStatus.nextRunAt = new Date(Date.now() + MHE_WATCH_INITIAL_DELAY_MS).toISOString();
-
-    verifyMailProvider();
-    setTimeout(runMheWatcherDaemon, MHE_WATCH_INITIAL_DELAY_MS);
+    // Re-read the shared schedule even when paused, so failover and changes
+    // made on the other backend take effect without restarting either service.
+    const check = async () => {
+        try {
+            await watcherSchedule.tick();
+        } catch (error) {
+            console.error('[MHE-Watch] Schedule check failed:', error.message);
+        } finally {
+            setTimeout(check, 30000);
+        }
+    };
+    check();
 }
 
 // ------------------------------------------------------------
@@ -1841,21 +1839,37 @@ app.post('/api/admin/insights', mheAdminLimiter, async (req, res) => {
     }
 });
 
+app.post('/api/admin/mhe-watch/schedule', mheAdminLimiter, async (req, res) => {
+    if (!mheAdminAuthorized(req, res)) return;
+    const { enabled } = req.body;
+    if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'Expected enabled to be true or false.' });
+    if (enabled && watcherBlock) return res.status(409).json({ error: watcherBlock });
+    try {
+        const saved = await watcherSchedule.setEnabled(enabled);
+        res.json({ success: true, enabled: saved.enabled, nextRunAt: saved.nextRunAt });
+    } catch (error) {
+        console.error('[MHE-Watch] Failed to save schedule:', error.message);
+        res.status(503).json({ error: 'Could not save the watcher setting. Reload and try again.' });
+    }
+});
+
 app.post('/api/admin/mhe-watch/status', mheAdminLimiter, async (req, res) => {
     if (!mheAdminAuthorized(req, res)) return;
     try {
         const snap = await MheSnapshot.findOne({ key: MHE_WATCH_SNAPSHOT_KEY }).select('-__v');
+        const schedule = watcherBlock ? { enabled: false, nextRunAt: null } : await watcherSchedule.read();
         const now = Date.now();
         res.json({
             success: true,
-            enabled: MHE_WATCH_ENABLED,
+            enabled: schedule.enabled,
+            scheduleBlocked: watcherBlock,
             mailProvider: mheMailProviderName(),
             recipients: MHE_WATCH_RECIPIENTS,
             sectionId: MHE_WATCH_SECTION_ID,
             intervalMinutes: MHE_WATCH_INTERVAL_MIN,
             consecutiveFailures: mheWatchConsecutiveFailures,
             scrapeBusy: mheScrapeBusy,
-            status: mheWatchStatus,
+            status: { ...mheWatchStatus, nextRunAt: schedule.nextRunAt },
             snapshot: snap ? {
                 updatedAt: snap.updatedAt,
                 assignments: Array.isArray(snap.data) ? snap.data.length : 0,

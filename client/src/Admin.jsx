@@ -5,7 +5,7 @@ import {
   MessageSquare, LogOut, Loader2, X, Calendar, Clock, Search, BarChart3,
   AlertCircle, ArrowUpRight, ArrowDownRight, Zap, Radio, Mail, Hexagon, Brain,
   Sparkles, Flame, Target, Layers, RefreshCw, Send, Play, ShieldAlert, GitBranch,
-  Moon, Sun, Network, Repeat
+  Moon, Sun, Network, Repeat, Square
 } from 'lucide-react';
 
 import { API_BASE_URL } from './config';
@@ -1608,20 +1608,22 @@ function Dashboard({ adminPassword, logout }) {
   const nameOf = useCallback((email) => (A && A.userInfo.get(email) && A.userInfo.get(email).name) || email, [A]);
 
   const [watcherRevision, setWatcherRevision] = useState(0);
+  const watcherRequest = useRef(0);
   const loadWatcher = () => setWatcherRevision(n => n + 1);
   useEffect(() => {
     if (tab !== 'watcher') return;
+    const request = ++watcherRequest.current;
     const controller = new AbortController();
     axios.post(API_BASE_URL + '/api/admin/mhe-watch/status', { password: adminPassword }, {
       signal: controller.signal, timeout: 15000
     }).then(res => {
       if (!res.data?.status) throw new Error('Missing watcher status');
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && request === watcherRequest.current) {
         setWatcher(res.data);
         setWatcherError('');
       }
     }).catch(err => {
-      if (!controller.signal.aborted) setWatcherError(err.response?.data?.error || 'Could not load watcher status.');
+      if (!controller.signal.aborted && request === watcherRequest.current) setWatcherError(err.response?.data?.error || 'Could not load watcher status.');
     });
     return () => controller.abort();
   }, [tab, adminPassword, watcherRevision]);
@@ -1634,13 +1636,28 @@ function Dashboard({ adminPassword, logout }) {
     if (watcherBusy) return;
     setWatcherBusy(kind); setWatcherMsg('');
     try {
+      if (kind === 'schedule') {
+        clearTimeout(watcherTimer.current);
+        const enabled = !watcher.enabled;
+        const { data } = await axios.post(API_BASE_URL + '/api/admin/mhe-watch/schedule',
+          { password: adminPassword, enabled }, { timeout: 15000 });
+        if (!data.success || data.enabled !== enabled) throw new Error('Unexpected watcher response');
+        watcherRequest.current++;
+        setWatcher(prev => ({ ...prev, enabled, status: { ...prev.status, nextRunAt: data.nextRunAt } }));
+        setWatcherError('');
+        setWatcherMsg(enabled ? 'Scheduled checks are on.' : 'Scheduled checks stopped. Any check in progress will finish.');
+        return;
+      }
       const res = await axios.post(API_BASE_URL + '/api/admin/mhe-watch/' + kind, { password: adminPassword });
       setWatcherMsg(kind === 'test-mail' ? 'Test email sent via ' + res.data.provider + '.' : res.data.message || 'Started.');
       if (kind === 'run') {
         clearTimeout(watcherTimer.current);
         watcherTimer.current = setTimeout(loadWatcher, 4000);
       }
-    } catch (err) { setWatcherMsg(err.response?.data?.error || 'Request failed.'); } finally { setWatcherBusy(''); }
+    } catch (err) {
+      if (kind === 'schedule') setWatcherError(err.response?.data?.error || 'Could not confirm the change. Reload to check the schedule.');
+      else setWatcherMsg(err.response?.data?.error || 'Request failed.');
+    } finally { setWatcherBusy(''); }
   };
 
   const K = A?.kpi;
@@ -2124,12 +2141,19 @@ function Dashboard({ adminPassword, logout }) {
       <div className="ap-grid">
         <Panel title="Watcher status" icon={Radio} sub="Scheduled McGraw Hill scrape with email alerts for changes and passed due dates"
           right={<div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button className="ap-btn" onClick={() => { setWatcherMsg(''); loadWatcher(); }}><RefreshCw size={14} />Reload</button>
+            <button className="ap-btn" disabled={!!watcherBusy} onClick={() => { setWatcherMsg(''); loadWatcher(); }}><RefreshCw size={14} />Reload</button>
+            {watcher && <button className="ap-btn" disabled={!!watcherBusy || !!watcher.scheduleBlocked || !!watcherError}
+              onClick={() => watcherAction('schedule')}>
+              {watcherBusy === 'schedule' ? <Loader2 size={14} className="ap-spin" /> :
+                watcher.enabled ? <Square size={14} fill="currentColor" /> : <Play size={14} />}
+              {watcher.enabled ? 'Stop watcher' : 'Start watcher'}
+            </button>}
             <button className="ap-btn" disabled={!!watcherBusy} onClick={() => watcherAction('test-mail')}>{watcherBusy === 'test-mail' ? <Loader2 size={14} className="ap-spin" /> : <Send size={14} />}Test email</button>
             <button className="ap-btn dark" disabled={!!watcherBusy || watcher?.scrapeBusy} onClick={() => watcherAction('run')}>{watcherBusy === 'run' ? <Loader2 size={14} className="ap-spin" /> : <Play size={14} />}Run check now</button>
           </div>}>
           {watcherError && <div className="ap-alert err" role="alert"><AlertCircle size={16} />{watcherError}</div>}
-          {watcherMsg && <div className="ap-alert warn"><AlertCircle size={16} />{watcherMsg}</div>}
+          {watcher?.scheduleBlocked && <div className="ap-alert warn">{watcher.scheduleBlocked}</div>}
+          {watcherMsg && <div className="ap-alert warn" role="status">{watcherMsg}</div>}
           {watcher ? (
             <div className="ap-grid ap-3">
               {[['Enabled', watcher.enabled ? 'Yes' : 'No'], ['Mail provider', watcher.mailProvider], ['Interval', `${watcher.intervalMinutes || '—'} min`], ['Runs', watcher.status.runs], ['Last outcome', watcher.status.lastOutcome], ['Consecutive failures', watcher.consecutiveFailures], ['Last run', watcher.status.lastRunAt ? timeAgo(watcher.status.lastRunAt) : 'never'], ['Next run', watcher.status.nextRunAt ? new Date(watcher.status.nextRunAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' }) : '—'], ['Recipients', (watcher.recipients || []).length]].map(([k, v]) => (
