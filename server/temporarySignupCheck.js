@@ -11,10 +11,11 @@ module.exports = (app, {
     let report = null;
     app.post('/api/admin/temporary-signup-check', mheAdminLimiter, async (req, res) => {
         res.set('Cache-Control', 'no-store');
-        if (!process.env.ADMIN_PASSWORD || !backendRole) return res.sendStatus(403);
+        if (!process.env.ADMIN_PASSWORD || backendRole !== 'secondary') return res.sendStatus(404);
         if (!mheAdminAuthorized(req, res)) return;
-        if (req.body.run !== true || started) return res.json({ backendRole, started, report });
-        if (Date.now() > Date.parse('2027-01-02T21:34:00Z') || !await isActiveBackend()) return res.sendStatus(409);
+        if (req.body.run !== true || started) return res.json({ backendRole, started, report, target: 'secondary' });
+        if (Date.now() > Date.parse('2027-01-02T21:34:00Z')) return res.sendStatus(409);
+        const initialRole = await isActiveBackend();
         if (started) return res.json({ backendRole, started, report });
         started = true;
         const prefix = 'tmp_signup_' + crypto.randomUUID().replaceAll('-', '') + '_';
@@ -47,7 +48,7 @@ module.exports = (app, {
             };
             report = result;
             for (const n of [50, 100, 200]) {
-                if (res.destroyed || !await isActiveBackend()) {
+                if (res.destroyed || (await isActiveBackend()) !== initialRole) {
                     result.stop = 'preflight';
                     break;
                 }
@@ -58,7 +59,7 @@ module.exports = (app, {
                     const check = performance.now();
                     const active = await isActiveBackend();
                     return {active, readMs: Math.round(performance.now() - check), lagMs: Math.round(check-start-400)};
-                }).catch(() => ({active:false}));
+                }).catch(() => ({active:null}));
                 const outcomes = await Promise.allSettled(jobs);
                 const ms = outcomes.filter(o => o.status === 'fulfilled').map(o => o.value).sort((a,b) => a-b);
                 const batch = Math.round(performance.now() - start);
@@ -71,7 +72,7 @@ module.exports = (app, {
                     return counts;
                 }, {});
                 result.stages.push({ n, success:ms.length, failed:errors.length, failureCounts, over3s:ms.filter(t=>t>3000).length, median, p95:ms[Math.ceil(ms.length*.95)-1], max:ms.at(-1), batch, probe });
-                if (!probe.active || probe.lagMs > 1000 || errors.length >= n * 0.1) result.stop = 'health';
+                if (probe.active !== initialRole || probe.lagMs > 1000 || errors.length >= n * 0.1) result.stop = 'health';
                 if (result.stop || n === 200) break;
                 await wait(15000);
             }
