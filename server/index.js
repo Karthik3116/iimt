@@ -1752,11 +1752,6 @@ const mheAdminAuthorized = (req, res) => {
     return true;
 };
 
-require('./temporarySignupCheck')(app, {
-    mongoose, User, GoogleLoginWindow, AnalyticsEvent, TrafficLog, admitGoogleAccount,
-    isActiveBackend, mheAdminAuthorized, mheAdminLimiter, backendRole
-});
-
 const INSIGHTS_EVENT_LIMIT = 60000;
 
 // Only aggregate completed IST days. Nothing identifying leaves this query.
